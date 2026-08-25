@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .fit import Run, resample
+
 #: Channel naming for this campaign. The canonical CSVs are wide, with each
 #: species carrying its OWN time column -- the quadrupole scans its masses in
 #: sequence, so they are never sampled at the same instant.
@@ -95,3 +97,88 @@ def applied_correction_refs(document: dict) -> set[str]:
         for entry in document.get("corrections_applied", [])
         if isinstance(entry, dict) and entry.get("artifact_ref")
     }
+
+
+def run_from(mech, document, table, dt, observed_species="CO2"):
+    """Resample one dataset's channels onto the integrator's uniform grid.
+
+    The driving signal is assembled in the MECHANISM's gas order, so a mechanism
+    naming different species picks up the right columns without any change here.
+    A species the mechanism declares but the dataset does not measure is fed as
+    zero, which is correct for a product that starts absent and is the honest
+    failure mode for anything else -- it shows up immediately as a bad fit rather
+    than as a silently wrong column.
+    """
+    temperature = temperature_K(document)
+    resampled = {}
+    for species, (t_col, y_col) in SPECIES_CHANNELS.items():
+        if t_col in table and y_col in table:
+            _, values = resample(table[t_col], table[y_col], dt)
+            resampled[species] = values
+
+    if observed_species not in resampled:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')} has no {observed_species} channel "
+            f"to fit against; it carries {sorted(resampled)}"
+        )
+    n = min(len(v) for v in resampled.values())
+
+    columns = []
+    for species in mech.gas:
+        if species in resampled:
+            floor = 1e-9 if species != observed_species else 0.0
+            columns.append(np.clip(resampled[species][:n], floor, None))
+        else:
+            columns.append(np.zeros(n))
+
+    # The observed channel is NOT clipped. It used to be, on the reasoning that a
+    # negative mole fraction is a measurement artefact -- which is true of a
+    # DRIVING channel, where a negative activity is unphysical input, and false of
+    # the FITTED channel, where a small negative is the honest noisy estimate of a
+    # near-zero concentration. Clipping it here re-imposed exactly the clamp that
+    # `tcat-calibrate --param floor_policy=preserve` exists to lift, so the two
+    # policies differed only through interpolation and a comparison between them
+    # measured nothing. Any clamping of the fit target is a censoring decision and
+    # belongs to the calibration step, where it is declared and flagged.
+    censored, bound = _censoring_for(document, table, resampled, observed_species,
+                                    dt, n)
+    return Run(
+        label=document.get("dataset_id", "run"),
+        temperature_K=temperature,
+        dt=dt,
+        y=np.stack(columns, axis=1),
+        observed=resampled[observed_species][:n],
+        observed_species=observed_species,
+        censored=censored,
+        censoring_bound=bound,
+    )
+
+
+def _censoring_for(document, table, resampled, observed_species, dt, n):
+    """The censoring mask for the fitted channel, on the integrator's grid.
+
+    Resampled by NEAREST NEIGHBOUR, not linearly. The mask is a boolean fact
+    about a source sample; interpolating it would produce fractional censoring
+    at every boundary, and rounding that back to a bool would silently move the
+    boundary by up to half a step. Nearest neighbour keeps every grid point
+    answering the question "was the sample I came from a bound?".
+    """
+    channel = (document.get("channels") or {}).get(
+        SPECIES_CHANNELS[observed_species][1]) or {}
+    censoring = channel.get("censoring") or {}
+    if censoring.get("kind") in (None, "none"):
+        return None, None
+    flag_column = censoring.get("flag_column")
+    if not flag_column or flag_column not in table:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')} declares {observed_species} as "
+            f"censored but its flag column {flag_column!r} is not in the data "
+            f"(columns: {sorted(table)}). The mask is what makes censored points "
+            "addressable; without it the declaration cannot be acted on."
+        )
+    time_column = SPECIES_CHANNELS[observed_species][0]
+    source_t = np.asarray(table[time_column], dtype=float)
+    flags = np.asarray(table[flag_column], dtype=float) > 0.5
+    grid = np.arange(source_t[0], source_t[-1], dt)[:n]
+    nearest = np.clip(np.searchsorted(source_t, grid), 0, len(source_t) - 1)
+    return flags[nearest], float(censoring.get("lower_bound", 0.0))
