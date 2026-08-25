@@ -157,11 +157,19 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
 def _censoring_for(document, table, resampled, observed_species, dt, n):
     """The censoring mask for the fitted channel, on the integrator's grid.
 
-    Resampled by NEAREST NEIGHBOUR, not linearly. The mask is a boolean fact
-    about a source sample; interpolating it would produce fractional censoring
-    at every boundary, and rounding that back to a bool would silently move the
-    boundary by up to half a step. Nearest neighbour keeps every grid point
-    answering the question "was the sample I came from a bound?".
+    CONSERVATIVE: a grid point counts as censored only when BOTH source samples
+    bracketing it were censored. The observed values are resampled by linear
+    interpolation, so a grid point sitting between a clamped sample and an
+    unclamped one carries a value strictly above the bound -- it is a genuine
+    partial measurement, not a bound, and marking it censored would be a lie
+    about that value.
+
+    An earlier version used nearest neighbour, and the error it produced was
+    visible: the one-sided objective came out LARGER than the plain sum of
+    squares at the same parameters, which is impossible when every one-sided
+    residual is bounded by its plain counterpart. The cause was exactly this --
+    points flagged as bounds while holding interpolated values above the bound.
+    A mask and the values it describes have to be resampled compatibly.
     """
     channel = (document.get("channels") or {}).get(
         SPECIES_CHANNELS[observed_species][1]) or {}
@@ -180,5 +188,6 @@ def _censoring_for(document, table, resampled, observed_species, dt, n):
     source_t = np.asarray(table[time_column], dtype=float)
     flags = np.asarray(table[flag_column], dtype=float) > 0.5
     grid = np.arange(source_t[0], source_t[-1], dt)[:n]
-    nearest = np.clip(np.searchsorted(source_t, grid), 0, len(source_t) - 1)
-    return flags[nearest], float(censoring.get("lower_bound", 0.0))
+    upper = np.clip(np.searchsorted(source_t, grid), 0, len(flags) - 1)
+    lower = np.clip(upper - 1, 0, len(flags) - 1)
+    return flags[lower] & flags[upper], float(censoring.get("lower_bound", 0.0))
