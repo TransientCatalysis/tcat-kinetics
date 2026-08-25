@@ -52,7 +52,15 @@ def read_table(directory: Path) -> dict[str, np.ndarray]:
         rows = list(csv.DictReader(fh))
     if not rows:
         raise ValueError(f"{csvs[0]} has no data rows")
-    return {name: np.array([float(r[name]) for r in rows]) for name in rows[0]}
+    # An empty cell becomes NaN, not zero. One campaign's export carries no
+    # elapsed clock at all, and zero is a perfectly plausible timestamp -- so
+    # coercing the gap would put 33,000 simultaneous samples at t = 0 rather
+    # than failing or propagating.
+    return {
+        name: np.array([float(r[name]) if r[name] not in ("", None) else np.nan
+                        for r in rows])
+        for name in rows[0]
+    }
 
 
 def temperature_K(document: dict) -> float:
