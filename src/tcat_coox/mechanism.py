@@ -44,10 +44,28 @@ class Mechanism:
     gas_constant: float
     parameter_transform: str
     document: dict
+    #: Names of DERIVED constants -- reverse constants fixed by thermodynamic
+    #: closure. They occupy slots after the free constants in the vector the
+    #: integrator sees, but they are not fitted, carry no bounds, and never
+    #: appear in a covariance. `thermo.closure_map` computes them.
+    derived_names: tuple[str, ...] = ()
 
     @property
     def n_constants(self) -> int:
+        """Free (fitted) constants only. Bounds, packing, and covariance size."""
         return len(self.constant_names)
+
+    @property
+    def n_slots(self) -> int:
+        """Length of the vector the INTEGRATOR takes: free plus derived.
+
+        The distinction is load-bearing: JAX clips an out-of-bounds index
+        instead of raising, so a free-length vector handed to a mechanism with
+        derived slots would silently reuse the last constant for the closed
+        step. Callers that build constant vectors must extend to this length
+        (via `thermo.closure_map(...).extend`) before integrating.
+        """
+        return len(self.constant_names) + len(self.derived_names)
 
     def describe(self) -> str:
         lines = [f"{self.name}  ({self.spec_id})",
@@ -123,6 +141,7 @@ def from_document(document: dict) -> Mechanism:
             names.append(f"k_{i}")
 
         steps.append({
+            "step_number": i,
             "equation": equation,
             "name": raw.get("name", f"step {i}"),
             "reversible": bool(raw["reversible"]),
@@ -137,10 +156,26 @@ def from_document(document: dict) -> Mechanism:
             "reverse_index": reverse_index,
         })
 
+    # Second pass: a step whose reverse is fixed by thermodynamic closure gets a
+    # DERIVED slot after every free constant. The slot makes the integrator's
+    # rate law identical for fitted and closed reversibility -- the only
+    # difference is who fills the slot (the optimiser, or thermo.closure_map).
+    # Assigned after the free names so that adding a closure to a specification
+    # never renumbers the fitted vector, which would silently re-map every
+    # bound, pin, and covariance row.
+    derived: list[str] = []
+    for step in steps:
+        constraint = step["constraint"]
+        if (step["reversible"] and constraint
+                and constraint["kind"] == "thermodynamic_closure"):
+            step["reverse_index"] = len(names) + len(derived)
+            derived.append(f"k_{step['step_number']}~closure")
+
     return Mechanism(
         spec_id=document["spec_id"],
         name=document.get("name", document["spec_id"]),
         constant_names=tuple(names),
+        derived_names=tuple(derived),
         adsorbates=adsorbates,
         gas=gas,
         steps=tuple(steps),
@@ -158,16 +193,24 @@ def to_discopt_spec(mech: Mechanism, constants, temperature_K, **gas_fractions) 
     rate-control and apparent-kinetics machinery. discopt-mkm's guidance is to
     pass a spec and never hand-write the operator DSL, so that is what this does.
     """
-    if len(constants) != mech.n_constants:
+    if len(constants) not in (mech.n_constants, mech.n_slots):
         raise ValueError(
-            f"expected {mech.n_constants} constants {mech.constant_names}, "
+            f"expected {mech.n_constants} free constants {mech.constant_names} "
+            f"or {mech.n_slots} slots (free + derived {mech.derived_names}), "
             f"got {len(constants)}"
         )
+    # A free-length vector leaves the derived slots unfilled; the closed step is
+    # then rendered forward-only. That is the right behaviour for structural
+    # validation (element and site balance do not depend on a rate constant) and
+    # the WRONG one for integration -- integration paths extend first, via
+    # thermo.closure_map.
+    have_derived = len(constants) == mech.n_slots
     reactions = []
     for step in mech.steps:
         kf = float(constants[step["forward_index"]])
         entry = {"equation": step["equation"], "kf": kf, "name": step["name"]}
-        if step["reverse_index"] is not None:
+        if step["reverse_index"] is not None and (
+                step["reverse_index"] < mech.n_constants or have_derived):
             kr = float(constants[step["reverse_index"]])
             entry["equation"] = step["equation"].replace("->", "<=>")
             entry["Keq"] = kf / kr if kr else float("inf")

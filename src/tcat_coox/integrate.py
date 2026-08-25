@@ -230,6 +230,16 @@ def verify_against_discopt(mech, k, temperature_K, *, segments=None,
 
     from . import mechanism as _mech
 
+    # A free-length vector cannot drive a mechanism with derived slots: JAX
+    # clips an out-of-bounds index instead of raising, so the closed step would
+    # silently reuse the last constant. Extend here so every caller -- tests,
+    # the pipeline's cross-check -- compares the model that actually gets fitted.
+    k = np.asarray(k, dtype=float)
+    if len(k) == mech.n_constants and mech.derived_names:
+        from . import thermo
+
+        k = np.asarray(thermo.closure_map(mech, temperature_K).extend(k))
+
     integrate, _production = compile_integrator(mech)
     n_gas = len(mech.gas)
     if segments is None:
