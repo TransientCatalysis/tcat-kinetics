@@ -1,0 +1,566 @@
+"""A one-dimensional axially-dispersed packed-bed reactor, differentiable.
+
+The gradientless treatment in `integrate.py` has no reactor in it: the catalyst is
+taken to see the measured outlet composition, the gas is an input rather than a
+state, and the observable is a per-site rate times a fitted scale. That is a
+defensible low-conversion approximation and it is what this spoke has fitted so far.
+It is not what PSU fitted, and the M3 milestone is stated against *their* constants.
+A rate constant fitted under a gradientless model is not the same quantity as one
+fitted under a dispersed plug-flow model, so without this module the milestone cannot
+be evaluated -- any discrepancy is unattributable between our fit and our reactor.
+
+    eps dC_i/dt = D_L,i d2C_i/dz2 - d(u C_i)/dz + rho_bed sum_j nu_ij r_j
+        dtheta/dt = (1/Ct) sum_j nu_aj r_j                    at every node
+
+**Scheme: Strang split, Crank-Nicolson transport around a backward-Euler surface.**
+Both halves are chosen against a measured failure, not by preference.
+
+`integrate.py` rejects the trapezoid rule globally and is right to: it is not
+L-stable, and on the stiff surface modes its amplification factor tends to -1, so the
+fast coverages ring instead of relaxing and the Newton solve diverges. That argument
+is about the *surface*. On the transport half it inverts. Backward Euler applied to
+advection carries a numerical diffusion of ``u^2 dt / 2``, and on the B29 bed at the
+50 ms data grid that is **5.7x the physical dispersion** -- the model would quietly
+become a smeared CSTR, producing a plausible fit for a reason that has nothing to do
+with the bed. Crank-Nicolson has none: it is non-dissipative, so `dt` is set by
+accuracy rather than by a numerical-diffusion floor.
+
+So transport gets CN and the surface gets backward Euler, and each half is solved
+where its own stability argument holds.
+
+**Why this is fast enough to fit with.** The transport operator is linear and, with
+the velocity frozen at its feed value, constant -- so its Crank-Nicolson propagator is
+formed once, outside the optimiser, and every timestep of every function evaluation is
+a matrix-vector product against a cached array. Nothing about it depends on a fitted
+constant. What remains per step is `n_nodes` independent surface Newton solves, which
+`vmap` handles as one batched operation. The velocity is not really constant -- the
+injector pulse changes the total flow by about 7% -- so the difference is carried
+explicitly, as a correction to a term whose own timescale is 57 ms. That is not stiff
+and does not need to be inside the implicit solve.
+
+Everything stays inside `lax.scan` with fixed iteration counts because `fit.py`,
+`campaign.py` and `design.py` all take `jax.jacfwd` straight through the trajectory.
+An adaptive step or a convergence loop would break that, and the exact sensitivities
+are the main thing this implementation has over the reference.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import pi
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from . import transport as _tr
+from .integrate import _make_step, compile_rhs
+
+jax.config.update("jax_enable_x64", True)
+
+#: Convection discretisations. `upwind2` is the reference implementation's and the
+#: default; `upwind1` exists to make numerical diffusion visible in the convergence
+#: study rather than only arguable, and `centred` to show it going unstable.
+CONVECTION_SCHEMES = ("upwind2", "upwind1", "centred")
+
+#: Outlet closures. Both are zero-gradient in the dispersion term; they differ in
+#: whether the last cell convects.
+#:
+#: `psu` reproduces the reference exactly, INCLUDING its dropped convection term at
+#: node n -- which leaves that cell without an outflow and so does not conserve mass
+#: there. It is the default because reproducing PSU's constants requires reproducing
+#: PSU's discretisation, and a silent correction would make the comparison meaningless.
+#: `convective` keeps the upwind outflow and is the defensible one. The difference is
+#: measured, not argued: see tests/test_axial.py.
+OUTLET_CLOSURES = ("psu", "convective")
+
+
+@dataclass(frozen=True)
+class Bed:
+    """Packed-bed geometry and loading.
+
+    This is experiment metadata, not model choice -- it belongs to the dataset, and
+    the `bed` block added to the protocol schema on this branch is where it comes
+    from. None of it existed in any tcat record before: the numbers lived only in
+    PSU's MATLAB drivers.
+    """
+
+    length_m: float
+    diameter_m: float
+    void_fraction: float
+    particle_diameter_m: float
+    catalyst_mass_kg: float
+    site_density_mol_per_kg: float
+
+    @property
+    def area_m2(self) -> float:
+        return pi * self.diameter_m ** 2 / 4.0
+
+    @property
+    def volume_m3(self) -> float:
+        return self.area_m2 * self.length_m
+
+    @property
+    def bulk_density_kg_per_m3(self) -> float:
+        """Catalyst mass per unit BED volume, not per unit solid volume.
+
+        This is the factor that couples a per-kilogram surface rate to a per-cubic-
+        metre gas concentration, so getting it per-solid would inflate every rate by
+        the reciprocal of the solid fraction.
+        """
+        return self.catalyst_mass_kg / self.volume_m3
+
+    def __post_init__(self):
+        if not 0.0 < self.void_fraction < 1.0:
+            raise ValueError(
+                f"void_fraction must be in (0, 1), got {self.void_fraction}"
+            )
+        for name in ("length_m", "diameter_m", "particle_diameter_m",
+                     "catalyst_mass_kg", "site_density_mol_per_kg"):
+            if getattr(self, name) <= 0.0:
+                raise ValueError(f"{name} must be > 0, got {getattr(self, name)}")
+
+
+@dataclass(frozen=True)
+class AxialGrid:
+    """The spatial discretisation. Part of the hypothesis, so it is hashed."""
+
+    n_nodes: int = 41
+    convection: str = "upwind2"
+    outlet: str = "psu"
+
+    def __post_init__(self):
+        if self.n_nodes < 3:
+            raise ValueError(
+                f"n_nodes must be at least 3 for a second-order stencil, got "
+                f"{self.n_nodes}"
+            )
+        if self.convection not in CONVECTION_SCHEMES:
+            raise ValueError(
+                f"convection scheme {self.convection!r} is not implemented; this "
+                f"spoke implements {list(CONVECTION_SCHEMES)}"
+            )
+        if self.outlet not in OUTLET_CLOSURES:
+            raise ValueError(
+                f"outlet closure {self.outlet!r} is not implemented; this spoke "
+                f"implements {list(OUTLET_CLOSURES)}"
+            )
+
+    def spacing(self, length_m: float) -> float:
+        return length_m / (self.n_nodes - 1)
+
+
+def transport_matrix(dispersion: float, velocity: float, grid: AxialGrid,
+                     length_m: float, void_fraction: float):
+    """The linear transport operator for one species: ``dC/dt = A C + b C_inlet``.
+
+    `C` is the unknown vector at nodes 1..n-1; node 0 is the inlet and enters through
+    `b` as a Dirichlet value rather than as an unknown. Returns ``(A, b)`` as numpy
+    arrays -- they depend on geometry and gas properties only, never on a fitted
+    constant, so they are built once in double precision and cached.
+
+    `velocity` is the SUPERFICIAL velocity; the interstitial one, which is what
+    advects, is `velocity / void_fraction`.
+    """
+    n = grid.n_nodes
+    dz = grid.spacing(length_m)
+    u = velocity / void_fraction
+    n_unk = n - 1
+    A = np.zeros((n_unk, n_unk))
+    b = np.zeros(n_unk)
+
+    def add(row_node, col_node, value):
+        """Scatter into A, routing node 0 into the inlet vector b instead."""
+        if col_node == 0:
+            b[row_node - 1] += value
+        else:
+            A[row_node - 1, col_node - 1] += value
+
+    for i in range(1, n):
+        last = i == n - 1
+        # Dispersion: centred everywhere, mirrored at the outlet so dC/dz = 0.
+        if last:
+            add(i, i, -2.0 * dispersion / dz ** 2)
+            add(i, i - 1, 2.0 * dispersion / dz ** 2)
+        else:
+            add(i, i, -2.0 * dispersion / dz ** 2)
+            add(i, i - 1, dispersion / dz ** 2)
+            add(i, i + 1, dispersion / dz ** 2)
+
+        # Convection.
+        if last and grid.outlet == "psu":
+            continue                      # the reference drops it here; see OUTLET_CLOSURES
+        if grid.convection == "centred" or (grid.convection == "upwind2" and i == 1):
+            # A second-order upwind stencil needs two upstream nodes and node 1 has
+            # one, so the reference falls back to centred there. Reproduced.
+            if last:
+                add(i, i, -u / dz)        # no downstream node to centre against
+                add(i, i - 1, u / dz)
+            else:
+                add(i, i + 1, -u / (2 * dz))
+                add(i, i - 1, u / (2 * dz))
+        elif grid.convection == "upwind1" or i == 1:
+            add(i, i, -u / dz)
+            add(i, i - 1, u / dz)
+        else:
+            add(i, i, -3.0 * u / (2 * dz))
+            add(i, i - 1, 4.0 * u / (2 * dz))
+            add(i, i - 2, -u / (2 * dz))
+    return A, b
+
+
+def gradient_matrix(grid: AxialGrid, length_m: float):
+    """First-derivative operator ``dC/dz`` at nodes 1..n-1, acting on the FULL field.
+
+    Shape ``(n-1, n)`` -- it needs node 0, because the upwind stencils reach upstream
+    and near the inlet that is the boundary value. Uses the same stencil as the
+    convective term in `transport_matrix`, so the explicit velocity correction below
+    is consistent with the implicit transport it corrects rather than being a second,
+    differently-discretised advection.
+    """
+    n = grid.n_nodes
+    dz = grid.spacing(length_m)
+    G = np.zeros((n - 1, n))
+    for i in range(1, n):
+        last = i == n - 1
+        if last and grid.outlet == "psu":
+            continue                      # that cell has no convective term to correct
+        if grid.convection == "centred" or (grid.convection == "upwind2" and i == 1):
+            if last:
+                G[i - 1, i] += 1.0 / dz
+                G[i - 1, i - 1] += -1.0 / dz
+            else:
+                G[i - 1, i + 1] += 1.0 / (2 * dz)
+                G[i - 1, i - 1] += -1.0 / (2 * dz)
+        elif grid.convection == "upwind1" or i == 1:
+            G[i - 1, i] += 1.0 / dz
+            G[i - 1, i - 1] += -1.0 / dz
+        else:
+            G[i - 1, i] += 3.0 / (2 * dz)
+            G[i - 1, i - 1] += -4.0 / (2 * dz)
+            G[i - 1, i - 2] += 1.0 / (2 * dz)
+    return G
+
+
+def cn_propagator(A: np.ndarray, b: np.ndarray, dt: float):
+    """Crank-Nicolson propagator over `dt`: ``C <- P C + q C_inlet``.
+
+    Formed once and reused for every step and every optimiser iteration -- the whole
+    reason the split is worth its splitting error. A dense solve of an (n-1)-square
+    system at n <= 101 costs a millisecond once; doing it per step would dominate.
+
+    The inlet is held at its step-midpoint value, which keeps the scheme second order.
+    """
+    n = A.shape[0]
+    identity = np.eye(n)
+    left = identity - 0.5 * dt * A
+    P = np.linalg.solve(left, identity + 0.5 * dt * A)
+    q = np.linalg.solve(left, dt * b)
+    return P, q
+
+
+def build_operators(mech, bed: Bed, grid: AxialGrid, *, temperature_K: float,
+                    pressure_Pa: float, feed_mol_frac: dict, total_flow_m3_s: float,
+                    dt: float, carrier: str = "He", tracer: str | None = None,
+                    injector_fraction: float | None = None,
+                    injector_species: str | None = None):
+    """Everything about the bed that does not depend on a fitted constant.
+
+    Split out from `compile_axial_integrator` because the tracer simulation (which has
+    no mechanism at all) needs exactly this and nothing else, and because it is what
+    the grid-convergence study sweeps.
+    """
+    species = list(mech.gas)
+    extra = [s for s in ([carrier] + ([tracer] if tracer else [])) if s not in species]
+    binary = _tr.binary_diffusivity_matrix(species + extra, temperature_K, pressure_Pa)
+
+    y = np.array([float(feed_mol_frac.get(s, 0.0)) for s in species + extra])
+    # The carrier is the balance. Naming it explicitly rather than inferring it keeps
+    # a feed that does not sum to one from silently becoming a diffusivity error.
+    y[species.__len__() + extra.index(carrier)] = max(0.0, 1.0 - y.sum()
+                                                      + y[len(species) + extra.index(carrier)])
+    molecular = _tr.wilke_mixture_diffusivity(y, binary)[:len(species)]
+
+    us0 = total_flow_m3_s / bed.area_m2
+    dispersion = _tr.axial_dispersion(molecular, us0, bed.particle_diameter_m,
+                                      bed.void_fraction)
+
+    half = []
+    for d in dispersion:
+        A, b = transport_matrix(float(d), us0, grid, bed.length_m, bed.void_fraction)
+        half.append(cn_propagator(A, b, dt / 2.0))
+    P = jnp.asarray(np.stack([p for p, _ in half]))
+    q = jnp.asarray(np.stack([v for _, v in half]))
+    return {
+        "species": species,
+        "gradient": jnp.asarray(gradient_matrix(grid, bed.length_m)),
+        "void_fraction": bed.void_fraction,
+        "dispersion": dispersion,
+        "superficial_velocity": us0,
+        "P_half": P,
+        "q_half": q,
+        "concentration_total": pressure_Pa / (mech.gas_constant * temperature_K),
+        "temperature_K": temperature_K,
+        "pressure_Pa": pressure_Pa,
+        "dt": dt,
+        # The injector delivers CO and its argon tracer together, so the CO
+        # concentration stands for a stream 1/f_inj times larger. Without this the
+        # non-inert total is understated and the expansion correction with it.
+        "injector_fraction": (1.0 if injector_fraction is None
+                              else float(injector_fraction)),
+        "injector_species": injector_species,
+        "inert_feed_fraction": _inert_feed_fraction(
+            species, feed_mol_frac, injector_species,
+            1.0 if injector_fraction is None else float(injector_fraction)),
+    }
+
+
+def _inert_feed_fraction(species, feed_mol_frac, injector_species, injector_fraction):
+    """Mole fraction of the conserved carrier at the feed.
+
+    Helium passes through untouched, so the ratio of its feed fraction to its local
+    fraction is exactly the factor by which the gas has expanded or contracted. That
+    ratio is what sets the local velocity.
+    """
+    inert = 1.0
+    for name in species:
+        value = float(feed_mol_frac.get(name, 0.0))
+        inert -= value / injector_fraction if name == injector_species else value
+    return inert
+
+
+def simulate_tracer(bed: Bed, grid: AxialGrid, inlet, dt: float, *,
+                    dispersion: float, total_flow_m3_s: float):
+    """Outlet response of an inert tracer. No chemistry, no fitted parameters.
+
+    This is the cheapest possible falsification of the whole approach. Argon is
+    co-fed with CO, does not react, and is already ingested -- so its outlet trace
+    measures the bed's transport and nothing else, and the dispersion coefficient
+    that predicts it is computed rather than fitted. If this does not reproduce the
+    argon channel, no amount of kinetics will rescue what is built on top.
+
+    `inlet` is the tracer inlet on the integration grid, one value per step.
+    """
+    us0 = total_flow_m3_s / bed.area_m2
+    A, b = transport_matrix(dispersion, us0, grid, bed.length_m, bed.void_fraction)
+    # One full step here rather than two halves: with no reaction there is nothing to
+    # split around, so Strang would just be the same propagator applied twice.
+    P, q = cn_propagator(A, b, dt)
+    inlet = np.asarray(inlet, dtype=float)
+    c = np.zeros(A.shape[0])
+    out = np.empty(len(inlet))
+    out[0] = 0.0
+    for step in range(1, len(inlet)):
+        # Midpoint inlet keeps the scheme second order in time.
+        c = P @ c + q * 0.5 * (inlet[step] + inlet[step - 1])
+        out[step] = c[-1]
+    return out
+
+
+#: How the superficial velocity is treated.
+#:
+#: `psu-variable` reproduces the reference: opening the injector raises the total
+#: molar flow, so the velocity rises with it and each species is additionally
+#: convected by the resulting expansion gradient. On B29 that is about a 7% swing,
+#: and it lands hardest on oxygen -- the most abundant species, and the one whose
+#: inlet is diluted by the pulse rather than driven by it.
+#:
+#: `frozen` holds the velocity at its feed value. Cheaper, and wrong by that 7%.
+#: Kept because it isolates how much of the fit depends on the correction.
+VELOCITY_MODES = ("psu-variable", "frozen")
+
+
+def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
+                             velocity: str = "psu-variable"):
+    """Compile ``(integrate, outlet)`` for one mechanism on one bed.
+
+    `integrate(k, inlet, theta0, c0)` returns the gas field and coverage field over
+    the run, both in the model's own units (concentrations, mol/m3). `outlet(k,
+    inlet, theta0, c0, species)` returns the outlet-node MOLE FRACTION of one gas
+    species.
+
+    Mole fraction specifically, and not the mechanism's activity basis: the activity
+    basis is an internal convention that fixes the units of the rate constants, while
+    the mole fraction is what the instrument reports. Returning the latter is what
+    lets `fit.py` score an axial model and a gradientless one against the same
+    measured trace without knowing which reactor ran -- and the gradientless path
+    already predicts a mole fraction.
+
+    The mechanism is not built in: `compile_rhs` is reused verbatim from the
+    gradientless path, so adding a step or un-reversing one costs nothing here either.
+    """
+    if velocity not in VELOCITY_MODES:
+        raise ValueError(
+            f"velocity mode {velocity!r} is not implemented; this spoke implements "
+            f"{list(VELOCITY_MODES)}"
+        )
+    dtheta_dt, rates = compile_rhs(mech)
+
+    # The expansion correction is advective and EXPLICIT, so it carries a Courant
+    # condition that the implicit transport half does not. Above Courant ~1 the
+    # trajectory goes to NaN with no other symptom -- and because a NaN residual just
+    # makes a multistart attempt fail, the optimiser would quietly report "start 3:
+    # non-finite cost" and carry on with a silently coarser model. Refuse instead,
+    # and say which knob to turn: note that REFINING the grid makes this worse, which
+    # is the opposite of the usual instinct.
+    if velocity == "psu-variable":
+        courant = (operators["superficial_velocity"] / bed.void_fraction
+                   * operators["dt"] / grid.spacing(bed.length_m))
+        if courant > 0.9:
+            raise ValueError(
+                f"Courant number {courant:.2f} exceeds 0.9: the explicit expansion "
+                f"correction is unstable at n_nodes={grid.n_nodes} with "
+                f"dt={operators['dt']:.4g} s. Either lower dt below "
+                f"{0.9 * grid.spacing(bed.length_m) * bed.void_fraction / operators['superficial_velocity']:.4g} s "
+                f"or COARSEN the grid below n_nodes="
+                f"{int(1 + 0.9 * bed.length_m * bed.void_fraction / (operators['superficial_velocity'] * operators['dt']))}. "
+                "velocity='frozen' removes the constraint and about 4% of the "
+                "oxygen response with it."
+            )
+    n_ads = len(mech.adsorbates)
+    n_gas = len(mech.gas)
+    n_unk = grid.n_nodes - 1
+    site_density = bed.site_density_mol_per_kg
+
+    # dtheta/dt = (1/Ct) sum nu r. The site density divides the surface balance and
+    # nothing else, so it is folded in here rather than threaded through _make_step.
+    def surface_rhs(theta, activity, k):
+        return dtheta_dt(theta, activity, k) / site_density
+
+    step_surface = jax.vmap(_make_step(surface_rhs), in_axes=(0, 0, None, None))
+
+    # Net stoichiometric coefficient of each gas species in each step, derived from
+    # the mechanism rather than hard-coded -- a second CO2-producing route needs no
+    # change here.
+    nu = np.zeros((len(mech.steps), n_gas))
+    index = {name: i for i, name in enumerate(mech.gas)}
+    for j, step in enumerate(mech.steps):
+        if step["gas_product"] is not None:
+            nu[j, index[step["gas_product"]]] += 1.0
+        if step["gas_reactant"] is not None:
+            nu[j, index[step["gas_reactant"]]] -= 1.0
+    nu = jnp.asarray(nu)
+
+    P = operators["P_half"]
+    q = operators["q_half"]
+    dt = operators["dt"]
+    c_total = operators["concentration_total"]
+    # Surface rate is per kilogram of catalyst; the gas balance is per cubic metre of
+    # GAS, so the bulk density converts and the void fraction removes the solid.
+    coupling = bed.bulk_density_kg_per_m3 / bed.void_fraction
+
+    basis = mech.activity_basis
+    if basis == "mole_fraction":
+        to_activity = lambda c: c / c_total
+    elif basis == "partial_pressure":
+        rt = mech.gas_constant * operators["temperature_K"]
+        to_activity = lambda c: c * rt
+    elif basis == "concentration":
+        to_activity = lambda c: c
+    else:
+        raise ValueError(
+            f"activity_basis {basis!r} is not implemented by the axial reactor; "
+            "implemented bases are mole_fraction, partial_pressure, concentration"
+        )
+
+    G = operators["gradient"]
+    void = operators["void_fraction"]
+    us0 = operators["superficial_velocity"]
+    inert_feed = operators["inert_feed_fraction"]
+    f_inj = operators["injector_fraction"]
+    # Weight that turns the species vector into the non-inert total. The injected
+    # species stands in for its whole stream, tracer and balance gas included.
+    weight = jnp.asarray([
+        (1.0 / f_inj) if name == operators["injector_species"] else 1.0
+        for name in mech.gas
+    ])
+
+    def expansion(c_full):
+        """Explicit correction for a velocity that is not constant along the bed.
+
+        Two pieces, both from writing the conservative flux ``d(u C)/dz`` out
+        non-conservatively: the deviation of the local velocity from the frozen one
+        acting on ``dC/dz``, and the gas expanding or contracting as moles are added
+        by the injector and removed by reaction.
+
+        Explicit because it is not stiff -- it is a few-percent correction to a term
+        whose own timescale is the 57 ms transit -- and because keeping it out of the
+        implicit operator is what lets that operator be factorised once.
+        """
+        non_inert = c_full @ weight
+        inert_local = c_total - non_inert
+        u_local = us0 * c_total * inert_feed / inert_local        # (n_node,)
+        grad_c = G @ c_full                                        # (n_unk, n_gas)
+        grad_total = G @ non_inert                                 # (n_unk,)
+        u_in = u_local[1:]
+        drift = -(u_in - us0)[:, None] / void * grad_c
+        expand = -(c_full[1:] / void) * (u_in / inert_local[1:] * grad_total)[:, None]
+        return drift + expand
+
+    def transport_half(c, inlet_mid):
+        # (species, node, node) x (node, species) -> (node, species)
+        return jnp.einsum("snm,ms->ns", P, c) + q.T * inlet_mid
+
+    def react(c, theta, k):
+        """One full reaction step, node-local.
+
+        The surface is solved implicitly (it is stiff: at the fitted site count one
+        monolayer turns over in about 7 ms) and the gas explicitly against the new
+        coverages (it is not: conversion is a few percent over a 57 ms transit). The
+        two are split rather than coupled because coupling them would make every
+        Newton solve (n_gas + n_ads)-dimensional for no accuracy that survives the
+        splitting error already present.
+        """
+        activity = to_activity(c)
+        theta_new = step_surface(theta, activity, k, dt)
+        r = jax.vmap(lambda th, a: rates(th, a, k))(theta_new, activity)
+        c_new = c + dt * coupling * (r @ nu)
+        if velocity == "psu-variable":
+            c_new = c_new.at[1:].add(dt * expansion(c))
+        return c_new, theta_new
+
+    @jax.jit
+    def integrate(k, inlet, theta0, c0):
+        """inlet is (n_step, n_gas) CONCENTRATIONS at node 0."""
+        mid = 0.5 * (inlet[1:] + inlet[:-1])
+
+        def body(carry, inlet_mid):
+            c, theta = carry
+            c = transport_half(c, inlet_mid)
+            # Node 0 is the Dirichlet inlet and carries no gas unknown, but it does
+            # carry catalyst, so its coverage still evolves against the inlet gas.
+            c_full = jnp.vstack([inlet_mid[None, :], c])
+            c_full, theta = react(c_full, theta, k)
+            c = transport_half(c_full[1:], inlet_mid)
+            return (c, theta), (c, theta)
+
+        (_, _), (cs, thetas) = jax.lax.scan(body, (c0, theta0), mid)
+        return (jnp.concatenate([c0[None, ...], cs]),
+                jnp.concatenate([theta0[None, ...], thetas]))
+
+    def outlet(k, inlet, theta0, c0, species):
+        if species not in index:
+            raise ValueError(
+                f"{species!r} is not a gas species of this mechanism "
+                f"{list(mech.gas)}"
+            )
+        column = index[species]
+
+        @jax.jit
+        def _run(k, inlet, theta0, c0):
+            gas, _ = integrate(k, inlet, theta0, c0)
+            return gas[:, -1, column] / c_total
+
+        return _run(k, inlet, theta0, c0)
+
+    return integrate, outlet
+
+
+def clean_bed(mech, grid: AxialGrid):
+    """A bed at rest: clean surface everywhere, no gas anywhere.
+
+    The reference starts here too and then feeds 60 s of steady inlet before the
+    measured window, so the initial condition is conditioned away rather than fitted.
+    """
+    return (jnp.zeros((grid.n_nodes, len(mech.adsorbates))),
+            jnp.zeros((grid.n_nodes - 1, len(mech.gas))))

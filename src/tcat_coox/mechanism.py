@@ -261,3 +261,57 @@ def build(mech: Mechanism, constants, temperature_K, **gas_fractions):
     import discopt.mkm as mk
 
     return mk.from_spec(to_discopt_spec(mech, constants, temperature_K, **gas_fractions))
+
+
+#: Reactor kinds this spoke implements. A spec naming anything else is REFUSED
+#: rather than approximated: the reactor model determines what a fitted constant
+#: means, so quietly running a different one would put an incomparable number under
+#: the specification's id.
+REACTOR_KINDS = ("axially-dispersed-packed-bed",)
+
+#: The correlation set `transport.py` computes from. Same role as the thermodynamics
+#: block's `gas_data_source`: the specification names which physics it was fitted
+#: against, and an implementation whose correlations differ must refuse.
+REACTOR_DISPERSION_TAG = "edwards-richardson-fuller-wilke"
+
+
+def spec_reactor(mech) -> dict | None:
+    """The specification's reactor block, or None for the gradientless treatment.
+
+    The reactor model is a property of the HYPOTHESIS, not of the fitting code. A
+    rate constant fitted in a dispersed bed is not the same quantity as one fitted at
+    a point -- the axial coverage gradient is large here, about 0.4 of a monolayer in
+    CO* across the bed at the peak of a pulse -- so the two cannot share an artifact
+    id. A spec carrying this block asks for the bed; a spec without it keeps today's
+    gradientless meaning, unchanged and bit-identical.
+
+    Mirrors `campaign.spec_thermodynamics`, including its refusals: naming a
+    correlation set this implementation does not compute from is an error, not a
+    warning, for the same reason.
+    """
+    block = mech.document.get("reactor")
+    if not block:
+        return None
+    kind = block.get("kind")
+    if kind not in REACTOR_KINDS:
+        raise ValueError(
+            f"{mech.spec_id} asks for reactor kind {kind!r}; this spoke implements "
+            f"{list(REACTOR_KINDS)}. The gradientless treatment is the ABSENCE of a "
+            "reactor block, not a kind."
+        )
+    dispersion = block.get("dispersion", REACTOR_DISPERSION_TAG)
+    if dispersion != REACTOR_DISPERSION_TAG:
+        raise ValueError(
+            f"{mech.spec_id} names dispersion {dispersion!r} but this implementation "
+            f"computes from {REACTOR_DISPERSION_TAG!r}; refusing to put a different "
+            "computation under the specification's id."
+        )
+    reconstruction = block.get("inlet_reconstruction", {})
+    method = reconstruction.get("method", "tracer-shift")
+    if method not in ("tracer-shift",):
+        raise ValueError(
+            f"{mech.spec_id} asks for inlet reconstruction {method!r}, which is not "
+            "implemented. 'declared' needs a logged valve schedule, which this "
+            "campaign does not have -- see section 1.4 of the meeting agenda."
+        )
+    return block
