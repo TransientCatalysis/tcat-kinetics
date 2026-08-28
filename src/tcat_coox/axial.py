@@ -369,9 +369,20 @@ def simulate_tracer(bed: Bed, grid: AxialGrid, inlet, dt: float, *,
 #: Kept because it isolates how much of the fit depends on the correction.
 VELOCITY_MODES = ("psu-variable", "frozen")
 
+#: What one unit of rate means, and therefore the units of every constant.
+#:
+#: `per-catalyst-mass` is the reference implementation's convention: rates in
+#: mol/(kg s), coverages evolving as r/Ct. `per-site` makes the rates turnover
+#: frequencies -- coverages evolve as r directly, and the measured site density
+#: moves into the gas-coupling factor. The physics is identical; what changes is
+#: which numbers the optimiser sees, and per-site makes them UNIT-IDENTICAL to the
+#: gradientless treatment's, so the two reactors can be compared by subtraction.
+RATE_BASES = ("per-catalyst-mass", "per-site")
+
 
 def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
-                             velocity: str = "psu-variable"):
+                             velocity: str = "psu-variable",
+                             rate_basis: str = "per-catalyst-mass"):
     """Compile ``(integrate, outlet)`` for one mechanism on one bed.
 
     `integrate(k, inlet, theta0, c0)` returns the gas field and coverage field over
@@ -393,6 +404,11 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         raise ValueError(
             f"velocity mode {velocity!r} is not implemented; this spoke implements "
             f"{list(VELOCITY_MODES)}"
+        )
+    if rate_basis not in RATE_BASES:
+        raise ValueError(
+            f"rate_basis {rate_basis!r} is not implemented; this spoke implements "
+            f"{list(RATE_BASES)}"
         )
     dtheta_dt, rates = compile_rhs(mech)
 
@@ -422,10 +438,14 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
     n_unk = grid.n_nodes - 1
     site_density = bed.site_density_mol_per_kg
 
-    # dtheta/dt = (1/Ct) sum nu r. The site density divides the surface balance and
-    # nothing else, so it is folded in here rather than threaded through _make_step.
+    # Per-catalyst-mass: dtheta/dt = (1/Ct) sum nu r, rates in mol/(kg s).
+    # Per-site: dtheta/dt = sum nu r directly, rates as turnover frequencies; the
+    # site density then shows up in the GAS coupling instead (below), because the
+    # bed still holds Ct moles of sites per kilogram whatever units the rates use.
+    surface_divisor = site_density if rate_basis == "per-catalyst-mass" else 1.0
+
     def surface_rhs(theta, activity, k):
-        return dtheta_dt(theta, activity, k) / site_density
+        return dtheta_dt(theta, activity, k) / surface_divisor
 
     step_surface = jax.vmap(_make_step(surface_rhs), in_axes=(0, 0, None, None))
 
@@ -445,9 +465,12 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
     q = operators["q_half"]
     dt = operators["dt"]
     c_total = operators["concentration_total"]
-    # Surface rate is per kilogram of catalyst; the gas balance is per cubic metre of
-    # GAS, so the bulk density converts and the void fraction removes the solid.
+    # The gas balance is per cubic metre of GAS: the bulk density converts from
+    # per-kilogram, the void fraction removes the solid, and under per-site rates
+    # the site density converts turnovers back to moles.
     coupling = bed.bulk_density_kg_per_m3 / bed.void_fraction
+    if rate_basis == "per-site":
+        coupling = coupling * site_density
 
     basis = mech.activity_basis
     if basis == "mole_fraction":

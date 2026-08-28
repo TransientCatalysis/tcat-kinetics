@@ -191,3 +191,138 @@ def _censoring_for(document, table, resampled, observed_species, dt, n):
     upper = np.clip(np.searchsorted(source_t, grid), 0, len(flags) - 1)
     lower = np.clip(upper - 1, 0, len(flags) - 1)
     return flags[lower] & flags[upper], float(censoring.get("lower_bound", 0.0))
+
+
+# --------------------------------------------------------------------------- #
+# The axial reactor's view of a dataset
+# --------------------------------------------------------------------------- #
+
+def bed_from(document: dict):
+    """The packed-bed geometry, as an `axial.Bed`.
+
+    Sibling of `temperature_K`: same document, one key over. The bed block was
+    added to the protocol schema precisely because a reactor model cannot run
+    without it and the numbers previously existed only inside PSU's analysis
+    code -- so its absence here is a data gap to be named, not defaulted around.
+    """
+    from . import axial
+
+    base = document.get("protocol", {}).get("base_conditions", {})
+    bed = base.get("bed")
+    if not bed:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')} carries no "
+            "protocol.base_conditions.bed record; an axial fit cannot run without "
+            "the bed geometry, and guessing it would put a wrong residence time "
+            "under a valid artifact id"
+        )
+    try:
+        return axial.Bed(
+            length_m=float(bed["length_mm"]) / 1e3,
+            diameter_m=float(bed["diameter_mm"]) / 1e3,
+            void_fraction=float(bed["void_fraction"]),
+            particle_diameter_m=float(bed["particle_diameter_um"]) * 1e-6,
+            catalyst_mass_kg=float(base["catalyst_mass_g"]) / 1e3,
+            site_density_mol_per_kg=float(bed["site_density_umol_per_g"]) * 1e-3,
+        )
+    except KeyError as exc:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')}'s bed record is missing "
+            f"{exc}; length_mm, diameter_mm, void_fraction, particle_diameter_um "
+            "and site_density_umol_per_g are all load-bearing"
+        ) from exc
+
+
+#: Standard cm^3/min -> mol-consistent m^3/s at the sccm reference state. The
+#: 'standard' in sccm is 0 C / 1 atm here, matching the reference implementation's
+#: use of the raw flow numbers; the few-percent choice of reference cancels in
+#: every ratio the model actually uses (velocities scale all flows together).
+SCCM_TO_M3_S = 1e-6 / 60.0
+
+
+def axial_conditions(document: dict) -> dict:
+    """Everything `axial.build_operators` and `inlet.reconstruct` need.
+
+    NAMING TRAP, recorded where the code lives: the workbook's -- and therefore
+    the record's -- `total_flow_sccm` is the CARRIER flow (PSU's QN, 100 sccm).
+    The flow through the bed is carrier + injector, which is what the fixture's
+    QT = 107.53 sccm confirms. Renaming the record field would misstate what the
+    workbook says; converting here keeps the record honest and the model right.
+    """
+    base = document.get("protocol", {}).get("base_conditions", {})
+    try:
+        carrier_m3_s = float(base["total_flow_sccm"]) * SCCM_TO_M3_S
+        injector_m3_s = float(base["injector_sccm"]) * SCCM_TO_M3_S
+        injector_mol_frac = dict(base["injector_mol_frac"])
+        feed_mol_frac = dict(base.get("feed_mol_frac", {}))
+        pressure_Pa = float(base["pressure_kPa"]) * 1e3
+    except KeyError as exc:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')} is missing {exc} in "
+            "protocol.base_conditions; the axial reactor needs the flows, the "
+            "injector composition, and the pressure"
+        ) from exc
+    return {
+        "pressure_Pa": pressure_Pa,
+        "carrier_m3_s": carrier_m3_s,
+        "injector_m3_s": injector_m3_s,
+        "total_flow_m3_s": carrier_m3_s + injector_m3_s,
+        "injector_mol_frac": injector_mol_frac,
+        "carrier": base.get("carrier", "He"),
+        # SECOND TRAP, same origin: `feed_mol_frac` mixes two conventions. The
+        # steady species' value (O2: 0.2) is the CARRIER stream's own fraction --
+        # PSU's fO2, straight from the workbook -- while the tracer's (Ar: 0.0035)
+        # is the measured MIXED-feed fraction, fAr x QS/QT. The fixture confirms
+        # both readings (yO2 feed = 0.186 = 0.2 x 100/107.5; yAr = 0.0035). So the
+        # carrier composition is taken verbatim, not re-inflated.
+        "carrier_mol_frac": {
+            name: value for name, value in feed_mol_frac.items()
+            if name not in injector_mol_frac
+        },
+        "feed_mol_frac": feed_mol_frac,
+    }
+
+
+def axial_channels(document: dict, table: dict, species) -> dict:
+    """Per-species (stamps, values) pairs, raw and unresampled.
+
+    The quadrupole timestamps each mass separately, so the channels are never
+    interpolated onto a shared grid here: the axial fit evaluates the MODEL at
+    each channel's own stamps instead, which avoids inventing a 57 ms alignment
+    the instrument never had. NaN rows (a channel that stops early) are dropped
+    per channel rather than truncating the others to match.
+    """
+    out = {}
+    for name in species:
+        t_col, y_col = SPECIES_CHANNELS.get(name, (None, None))
+        if t_col is None or t_col not in table or y_col not in table:
+            continue
+        stamps = np.asarray(table[t_col], dtype=float)
+        values = np.asarray(table[y_col], dtype=float)
+        keep = np.isfinite(stamps) & np.isfinite(values)
+        if keep.sum() < 16:
+            continue
+        out[name] = (stamps[keep], values[keep])
+    return out
+
+
+def axial_censoring(document: dict, table: dict, species: str):
+    """(mask, bound) for one channel, on that channel's OWN stamps.
+
+    Far simpler than the gradientless `_censoring_for`, and deliberately: with no
+    resampling there is no conservative mask-propagation question. The flag column
+    is aligned row-for-row with the channel it flags.
+    """
+    t_col, y_col = SPECIES_CHANNELS[species]
+    declaration = (document.get("channels") or {}).get(y_col, {}).get("censoring")
+    if not declaration:
+        return None, None
+    flag_column = declaration.get("flag_column")
+    if not flag_column or flag_column not in table:
+        return None, None
+    stamps = np.asarray(table[t_col], dtype=float)
+    values = np.asarray(table[y_col], dtype=float)
+    flags = np.asarray(table[flag_column], dtype=float)
+    keep = np.isfinite(stamps) & np.isfinite(values)
+    bound = declaration.get("lower_bound")
+    return flags[keep] > 0.5, (float(bound) if bound is not None else None)

@@ -50,9 +50,15 @@ def tracer_shift(tracer_time_s, tracer_fraction, target_time_s, *,
         )
     if t.size < 2:
         raise ValueError("tracer reconstruction needs at least two samples")
-    return PchipInterpolator(t - residence_time_s, y, extrapolate=True)(
-        np.asarray(target_time_s, dtype=float)
-    )
+    shifted = t - residence_time_s
+    # HOLD the edge values outside the measured window instead of extrapolating.
+    # The conditioning period predates the first sample by a minute, and a cubic
+    # extrapolated across a minute is an invention; the first measured value is
+    # the only defensible statement about it. The reference does the same thing
+    # by prepending t=0 carrying the first sample.
+    target = np.clip(np.asarray(target_time_s, dtype=float),
+                     shifted[0], shifted[-1])
+    return PchipInterpolator(shifted, y, extrapolate=False)(target)
 
 
 def reconstruct(tracer_time_s, tracer_fraction, target_time_s, *,
