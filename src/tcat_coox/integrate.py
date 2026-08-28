@@ -133,14 +133,35 @@ def _make_step(dtheta_dt):
         def residual(x):
             return x - theta - dt * dtheta_dt(x, y1, k)
 
-        jac = jax.jacfwd(residual)
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
 
-        def newton(x, _):
-            step = jnp.linalg.solve(jac(x), residual(x))
-            return _project(x - step), None
+            def newton(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                return _project(x - step), None
 
-        x, _ = jax.lax.scan(newton, _project(guess), None, length=n_newton)
-        return x
+            x, _ = jax.lax.scan(newton, x0, None, length=n_newton)
+            return x
+
+        def tangent_solve(g, y):
+            # g is the linearisation of the residual at the solution; solving it
+            # IS the implicit-function-theorem derivative of the step.
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(y)), y)
+
+        # DERIVATIVES GO THROUGH THE IMPLICIT FUNCTION THEOREM, NOT THE UNROLL.
+        # The primal is bit-identical to the plain 4-iteration Newton (custom_root
+        # calls `solve` for the value), but the tangent is computed by solving the
+        # linearised residual AT the solution rather than by differentiating
+        # through the unrolled iterations. That distinction is load-bearing at a
+        # stiff corner: the unrolled tangent recursion has its own stability
+        # boundary, separate from backward Euler's, and past it the sensitivities
+        # grow a few tenths of a percent per step -- invisible in any trajectory,
+        # e^300 over a fitting window. Measured on the B29 220 C optimum with k5
+        # on its 1e9 bound: unrolled-AD Jacobian columns reached 1e150 while
+        # central finite differences of the same prediction were O(1e-2). The
+        # IFT tangent inherits the primal's L-stability instead, because it is
+        # propagated by the same (I - dt J)^{-1} that damps the state.
+        return jax.lax.custom_root(residual, _project(guess), solve, tangent_solve)
 
     return _step
 
