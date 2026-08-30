@@ -54,6 +54,21 @@ def compile_rhs(mech):
     n_ads = len(mech.adsorbates)
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
+    # The no-projection Newton in `_make_step` leans on the residual being
+    # polynomial in theta: smooth and finite for the slightly negative
+    # excursions a damped iterate can make. Integer exponents guarantee that;
+    # a fractional one would make theta**s NaN below zero, silently.
+    for step in mech.steps:
+        exponents = [step["sites_left"], step["sites_right"],
+                     *step["reactants"].values(), *step["products"].values()]
+        for e in exponents:
+            if float(e) != int(e):
+                raise ValueError(
+                    f"step {step.get('name', '?')!r} carries a non-integer "
+                    f"exponent {e!r}; the projection-free implicit step "
+                    "requires a polynomial residual (integer site counts and "
+                    "stoichiometries)")
+
     def rates(theta, y, k):
         """Rate of progress of each step.
 
@@ -97,13 +112,42 @@ def compile_rhs(mech):
     return dtheta_dt, rates
 
 
-#: Newton iterations per step. Fixed rather than a convergence loop so the whole
-#: trajectory compiles into one `lax.scan` and stays differentiable.
-N_NEWTON = 4
+#: The two-phase Newton budget, fixed rather than a convergence loop so the
+#: whole trajectory compiles into one `lax.scan` and stays differentiable.
+#: Phase one GLOBALISES: projected Newton, whose clipping keeps the iterate in
+#: the physical basin (measured: at a forcing switch the unguarded iteration
+#: runs off to theta ~ [-0.95, 2.67, ...] and ping-pongs near a spurious
+#: attractor forever). Phase two POLISHES: damped, UNPROJECTED Newton from the
+#: globalised point, so the returned value is a genuine root of the residual --
+#: which is what `custom_root`'s implicit-function-theorem tangent linearises.
+#: An unconverged or projected iterate makes primal and tangent inconsistent:
+#: the measured 2026-08-29 defect (AD Jacobian ~3e-2 absolute error at a
+#: saturated optimum, soft singular values fabricated 40x too small).
+#: Measured with 6+6 on a stiff switching trajectory (dt*k ~ 2e3): worst
+#: residual 6e-13, coverages interior, FD-vs-AD per-column agreement 5e-5,
+#: h-sweep cleanly second-order to 4e-9. Retuning any of these constants
+#: changes what the solver computes: that is a new solver id, never an edit.
+N_PROJECTED = 6
+N_POLISH = 6
+
+#: Kept for metadata: the total implicit-solve budget per step.
+N_NEWTON = N_PROJECTED + N_POLISH
+
+#: Smooth trust limiter for the polish phase, in coverage units. The simplex
+#: has diameter ~1, so no honest terminal update exceeds this; the limiter is
+#: smooth in x and tends to 1 as the step shrinks, so quadratic convergence
+#: survives while a near-singular Jacobian's 1e6-sized step cannot eject the
+#: iterate from the basin the projected phase found.
+TRUST_RADIUS = 0.5
 
 
 def _make_step(dtheta_dt):
     """Close a single backward-Euler step over a mechanism's right-hand side.
+
+    Returns a step function ``(theta, y1, k, dt) -> (theta_next, resnorm)``
+    where ``resnorm`` is the max-abs backward-Euler residual at the returned
+    point -- the convergence certificate, carried out of every scan so an
+    unconverged solve is visible instead of silent.
 
     **Backward Euler, not the trapezoid rule.** Both are A-stable and the
     trapezoid rule is second-order, so it looks like the better choice -- but it
@@ -122,13 +166,25 @@ def _make_step(dtheta_dt):
     `verify_against_discopt` measures the actual error against an implicit Radau
     reference rather than assuming it is small.
 
-    The state is clipped into the physical simplex after each step. Newton has no
-    idea coverages cannot be negative, and one excursion below zero on a term
-    like `theta**2` sends the next step somewhere unrecoverable.
+    **The returned point is a ROOT, not a projected iterate.** The old step
+    clipped every Newton iterate into the simplex and stopped after four, which
+    made the returned point a projected, unconverged fixed point rather than a
+    root of the residual -- while `custom_root`'s tangent is the exact-root IFT.
+    Tangents of a point the primal never visits: the 2026-08-29 audit measured
+    the consequence at a saturated optimum (soft Jacobian columns 270-660%
+    wrong, the primal micro-discontinuous with FD growing like 1/h). The cure
+    keeps the projection's one virtue -- globalisation into the physical basin --
+    as phase one, then abandons it for a damped, unprojected polish that
+    actually converges. The polish is safe outside the simplex because the site
+    exponents are integers (asserted in `compile_rhs`), so the residual is
+    polynomial in theta: smooth and finite for the small excursions a damped
+    terminal iterate can make. The converged root is path-independent, which is
+    also what removes the old primal's micro-discontinuities: LU pivot branches
+    and projection kinks only ever moved the warm start within the basin.
     """
 
-    def _step(theta, y1, k, dt, n_newton=N_NEWTON):
-        guess = theta + dt * dtheta_dt(theta, y1, k)
+    def _step(theta, y1, k, dt):
+        guess = _project(theta + dt * dtheta_dt(theta, y1, k))
 
         def residual(x):
             return x - theta - dt * dtheta_dt(x, y1, k)
@@ -136,11 +192,16 @@ def _make_step(dtheta_dt):
         def solve(f, x0):
             jac = jax.jacfwd(f)
 
-            def newton(x, _):
-                step = jnp.linalg.solve(jac(x), f(x))
-                return _project(x - step), None
+            def projected(x, _):
+                return _project(x - jnp.linalg.solve(jac(x), f(x))), None
 
-            x, _ = jax.lax.scan(newton, x0, None, length=n_newton)
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=N_PROJECTED)
+            x, _ = jax.lax.scan(polish, x, None, length=N_POLISH)
             return x
 
         def tangent_solve(g, y):
@@ -149,25 +210,33 @@ def _make_step(dtheta_dt):
             return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(y)), y)
 
         # DERIVATIVES GO THROUGH THE IMPLICIT FUNCTION THEOREM, NOT THE UNROLL.
-        # The primal is bit-identical to the plain 4-iteration Newton (custom_root
-        # calls `solve` for the value), but the tangent is computed by solving the
-        # linearised residual AT the solution rather than by differentiating
-        # through the unrolled iterations. That distinction is load-bearing at a
-        # stiff corner: the unrolled tangent recursion has its own stability
-        # boundary, separate from backward Euler's, and past it the sensitivities
-        # grow a few tenths of a percent per step -- invisible in any trajectory,
-        # e^300 over a fitting window. Measured on the B29 220 C optimum with k5
-        # on its 1e9 bound: unrolled-AD Jacobian columns reached 1e150 while
-        # central finite differences of the same prediction were O(1e-2). The
-        # IFT tangent inherits the primal's L-stability instead, because it is
-        # propagated by the same (I - dt J)^{-1} that damps the state.
-        return jax.lax.custom_root(residual, _project(guess), solve, tangent_solve)
+        # The tangent is computed by solving the linearised residual AT the
+        # solution rather than by differentiating through the unrolled
+        # iterations. That distinction is load-bearing at a stiff corner: the
+        # unrolled tangent recursion has its own stability boundary, separate
+        # from backward Euler's, and past it the sensitivities grow a few tenths
+        # of a percent per step -- invisible in any trajectory, e^300 over a
+        # fitting window. Measured on the B29 220 C optimum with k5 on its 1e9
+        # bound: unrolled-AD Jacobian columns reached 1e150 while central finite
+        # differences of the same prediction were O(1e-2). The IFT tangent
+        # inherits the primal's L-stability instead, because it is propagated by
+        # the same (I - dt J)^{-1} that damps the state. The IFT is only honest
+        # if the primal actually IS a root -- which is what the convergence of
+        # this solve, certified by `resnorm`, now guarantees.
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        resnorm = jax.lax.stop_gradient(jnp.max(jnp.abs(residual(x))))
+        return x, resnorm
 
     return _step
 
 
 def _project(theta):
-    """Clip coverages to [0, 1] and keep their sum below one site's worth."""
+    """Clip coverages to [0, 1] and keep their sum below one site's worth.
+
+    Applied to the initial guess and to the GLOBALISATION iterates only --
+    never to the polish phase, whose converged, unprojected root is what the
+    IFT tangent linearises. See `_make_step`.
+    """
     theta = jnp.clip(theta, 0.0, 1.0)
     total = jnp.sum(theta)
     return jnp.where(total > 1.0, theta / total, theta)
@@ -176,9 +245,12 @@ def _project(theta):
 def compile_integrator(mech):
     """Compile ``(integrate, production)`` for one mechanism.
 
-    `integrate(k, y, dt, theta0)` returns the coverage trajectory; `y` is
-    (n_grid, n_gas) measured mole fractions -- the catalyst is taken to see the
-    outlet composition, a gradientless reactor.
+    `integrate(k, y, dt, theta0)` returns ``(trajectory, newton_residual_max)``;
+    `y` is (n_grid, n_gas) measured mole fractions -- the catalyst is taken to
+    see the outlet composition, a gradientless reactor. The second element is
+    the worst backward-Euler residual over the whole trajectory: the
+    convergence certificate for every implicit solve, surfaced so an
+    unconverged step degrades loudly instead of silently.
 
     `production(k, y, dt, theta0, species)` returns the net per-site production
     rate of one gas species, summed over every step that releases or consumes it.
@@ -191,12 +263,13 @@ def compile_integrator(mech):
 
     @jax.jit
     def integrate(k, y, dt, theta0):
-        def body(theta, y1):
-            nxt = step_fn(theta, y1, k, dt)
-            return nxt, nxt
+        def body(carry, y1):
+            theta, worst = carry
+            nxt, res = step_fn(theta, y1, k, dt)
+            return (nxt, jnp.maximum(worst, res)), nxt
 
-        _, traj = jax.lax.scan(body, theta0, y[1:])
-        return jnp.vstack([theta0[None, :], traj])
+        (_, worst), traj = jax.lax.scan(body, (theta0, 0.0), y[1:])
+        return jnp.vstack([theta0[None, :], traj]), worst
 
     def production(k, y, dt, theta0, species):
         if species not in gas_index:
@@ -215,7 +288,7 @@ def compile_integrator(mech):
 
         @jax.jit
         def _run(k, y, dt, theta0):
-            traj = integrate(k, y, dt, theta0)
+            traj, _worst = integrate(k, y, dt, theta0)
 
             def at(theta, y1):
                 return rates(theta, y1, k)
@@ -283,7 +356,7 @@ def verify_against_discopt(mech, k, temperature_K, *, segments=None,
         y = jnp.stack(
             [jnp.full(n, float(fractions.get(name, 0.0))) for name in mech.gas], axis=1
         )
-        traj = integrate(jnp.asarray(k), y, dt, jnp.asarray(theta_ours))
+        traj, _worst = integrate(jnp.asarray(k), y, dt, jnp.asarray(theta_ours))
         theta_ours = np.asarray(traj[-1])
 
         conc = {gas_objects[name]: float(fractions.get(name, 0.0)) for name in mech.gas}

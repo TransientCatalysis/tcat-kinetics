@@ -385,7 +385,7 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
                              rate_basis: str = "per-catalyst-mass"):
     """Compile ``(integrate, outlet)`` for one mechanism on one bed.
 
-    `integrate(k, inlet, theta0, c0)` returns the gas field and coverage field over
+    `integrate(k, inlet, theta0, c0)` returns the gas field, coverage field, and worst Newton residual over
     the run, both in the model's own units (concentrations, mol/m3). `outlet(k,
     inlet, theta0, c0, species)` returns the outlet-node MOLE FRACTION of one gas
     species.
@@ -535,31 +535,37 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         splitting error already present.
         """
         activity = to_activity(c)
-        theta_new = step_surface(theta, activity, k, dt)
+        theta_new, res = step_surface(theta, activity, k, dt)
         r = jax.vmap(lambda th, a: rates(th, a, k))(theta_new, activity)
         c_new = c + dt * coupling * (r @ nu)
         if velocity == "psu-variable":
             c_new = c_new.at[1:].add(dt * expansion(c))
-        return c_new, theta_new
+        return c_new, theta_new, jnp.max(res)
 
     @jax.jit
     def integrate(k, inlet, theta0, c0):
-        """inlet is (n_step, n_gas) CONCENTRATIONS at node 0."""
+        """inlet is (n_step, n_gas) CONCENTRATIONS at node 0.
+
+        Returns ``(gas field, coverage field, newton_residual_max)`` -- the last
+        is the worst implicit-solve residual over every node and step, the
+        convergence certificate for the stiff surface half.
+        """
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
-            c, theta = carry
+            c, theta, worst = carry
             c = transport_half(c, inlet_mid)
             # Node 0 is the Dirichlet inlet and carries no gas unknown, but it does
             # carry catalyst, so its coverage still evolves against the inlet gas.
             c_full = jnp.vstack([inlet_mid[None, :], c])
-            c_full, theta = react(c_full, theta, k)
+            c_full, theta, res = react(c_full, theta, k)
             c = transport_half(c_full[1:], inlet_mid)
-            return (c, theta), (c, theta)
+            return (c, theta, jnp.maximum(worst, res)), (c, theta)
 
-        (_, _), (cs, thetas) = jax.lax.scan(body, (c0, theta0), mid)
+        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (c0, theta0, 0.0), mid)
         return (jnp.concatenate([c0[None, ...], cs]),
-                jnp.concatenate([theta0[None, ...], thetas]))
+                jnp.concatenate([theta0[None, ...], thetas]),
+                worst)
 
     def outlet(k, inlet, theta0, c0, species):
         if species not in index:
@@ -571,7 +577,7 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
 
         @jax.jit
         def _run(k, inlet, theta0, c0):
-            gas, _ = integrate(k, inlet, theta0, c0)
+            gas, _, _ = integrate(k, inlet, theta0, c0)
             return gas[:, -1, column] / c_total
 
         return _run(k, inlet, theta0, c0)
@@ -773,16 +779,19 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
     def integrate(k, inlet, theta0, c0):
         """Same signature and same field shapes as the transient integrator."""
         def body(carry, inlet_row):
-            theta, c = carry
+            theta, c, worst = carry
             c_full = jnp.vstack([inlet_row[None, :], c])
             activity = c_full * activity_scale
-            theta_new = step_surface(theta, activity, k, operators["dt"])
+            theta_new, res = step_surface(theta, activity, k, operators["dt"])
             c_new = solve_gas(theta_new, inlet_row, k)
-            return (theta_new, c_new), (c_new, theta_new)
+            return (theta_new, c_new, jnp.maximum(worst, jnp.max(res))), \
+                (c_new, theta_new)
 
-        (_, _), (cs, thetas) = jax.lax.scan(body, (theta0, c0), inlet[1:])
+        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (theta0, c0, 0.0),
+                                                   inlet[1:])
         return (jnp.concatenate([c0[None, ...], cs]),
-                jnp.concatenate([theta0[None, ...], thetas]))
+                jnp.concatenate([theta0[None, ...], thetas]),
+                worst)
 
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
@@ -796,7 +805,7 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
 
         @jax.jit
         def _run(k, inlet, theta0, c0):
-            gas, _ = integrate(k, inlet, theta0, c0)
+            gas, _, _ = integrate(k, inlet, theta0, c0)
             return gas[:, -1, column] / c_total
 
         return _run(k, inlet, theta0, c0)
@@ -915,11 +924,12 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
     @jax.jit
     def integrate(k, inlet, theta0, c0):
         def body(carry, scanned):
-            theta, c = carry
+            theta, c, worst = carry
             inlet_now, inlet_next = scanned
             c_full = jnp.vstack([inlet_now[None, :], c])
             activity = c_full * activity_scale
-            theta_new = step_surface(theta, activity, k, dt)
+            theta_new, res = step_surface(theta, activity, k, dt)
+            worst = jnp.maximum(worst, jnp.max(res))
 
             q_nodes, G_nodes = affine_nodes(theta_new[1:], k)
             reaction = jnp.zeros((size, size))
@@ -938,12 +948,14 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
             right = (identity + 0.5 * dt * M) @ c_flat + dt * constant
             c_new = jnp.linalg.solve(identity - 0.5 * dt * M, right)
             c_new = c_new.reshape(n_unk, n_gas)
-            return (theta_new, c_new), (c_new, theta_new)
+            return (theta_new, c_new, worst), (c_new, theta_new)
 
         scanned = (inlet[:-1], inlet[1:])
-        (_, _), (cs, thetas) = jax.lax.scan(body, (theta0, c0), scanned)
+        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (theta0, c0, 0.0),
+                                                   scanned)
         return (jnp.concatenate([c0[None, ...], cs]),
-                jnp.concatenate([theta0[None, ...], thetas]))
+                jnp.concatenate([theta0[None, ...], thetas]),
+                worst)
 
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
@@ -957,7 +969,7 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
 
         @jax.jit
         def _run(k, inlet, theta0, c0):
-            gas, _ = integrate(k, inlet, theta0, c0)
+            gas, _, _ = integrate(k, inlet, theta0, c0)
             return gas[:, -1, column] / c_total
 
         return _run(k, inlet, theta0, c0)

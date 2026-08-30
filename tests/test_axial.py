@@ -88,7 +88,7 @@ def _replay(ref, bed, mech, n_nodes, dt, velocity="psu-variable", tend=None):
     integrate, _outlet = ax.compile_axial_integrator(mech, bed, grid, ops,
                                                      velocity=velocity)
     theta0, c0 = ax.clean_bed(mech, grid)
-    gas, theta = integrate(jnp.asarray(ref["k5stepf"], dtype=float), feed, theta0, c0)
+    gas, theta, _worst = integrate(jnp.asarray(ref["k5stepf"], dtype=float), feed, theta0, c0)
     return grid_t, np.asarray(gas), np.asarray(theta)
 
 
@@ -290,10 +290,19 @@ def test_the_reference_outlet_closure_costs_only_a_transient(ref, bed):
 
 @pytest.mark.slow
 def test_the_site_balance_holds_at_every_node_and_every_time(ref, bed, psu_mechanism):
+    """Sum below one site's worth everywhere; coverages non-negative to
+    within discretisation error. The 2026-08-29 step rework returns the
+    CONVERGED backward-Euler root instead of a clamped iterate, and the exact
+    root of the discrete equations can sit a few 1e-4 below zero on a stiff
+    component within a step -- backward Euler does not guarantee positivity.
+    That excursion is the honest discrete solution (the old step silently
+    clamped it, which is what broke the tangents); the invariant that must
+    hold exactly is the site TOTAL, which the vacancy-as-remainder
+    construction enforces."""
     _, _, theta = _replay(ref, bed, psu_mechanism, 21, 2e-3, tend=20.0)
     total = theta.sum(axis=-1)
     assert np.all(total <= 1.0 + 1e-9), total.max()
-    assert np.all(theta >= -1e-9), theta.min()
+    assert np.all(theta >= -2e-3), theta.min()
 
 
 @pytest.mark.slow
