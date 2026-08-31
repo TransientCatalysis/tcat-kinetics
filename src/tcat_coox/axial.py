@@ -1,11 +1,11 @@
 """A one-dimensional axially-dispersed packed-bed reactor, differentiable.
 
-The gradientless treatment in `integrate.py` has no reactor in it: the catalyst is
+The differential treatment in `integrate.py` has no reactor in it: the catalyst is
 taken to see the measured outlet composition, the gas is an input rather than a
 state, and the observable is a per-site rate times a fitted scale. That is a
 defensible low-conversion approximation and it is what this spoke has fitted so far.
 It is not what PSU fitted, and the M3 milestone is stated against *their* constants.
-A rate constant fitted under a gradientless model is not the same quantity as one
+A rate constant fitted under a differential model is not the same quantity as one
 fitted under a dispersed plug-flow model, so without this module the milestone cannot
 be evaluated -- any discrepancy is unattributable between our fit and our reactor.
 
@@ -376,7 +376,7 @@ VELOCITY_MODES = ("psu-variable", "frozen")
 #: frequencies -- coverages evolve as r directly, and the measured site density
 #: moves into the gas-coupling factor. The physics is identical; what changes is
 #: which numbers the optimiser sees, and per-site makes them UNIT-IDENTICAL to the
-#: gradientless treatment's, so the two reactors can be compared by subtraction.
+#: differential treatment's, so the two reactors can be compared by subtraction.
 RATE_BASES = ("per-catalyst-mass", "per-site")
 
 
@@ -393,12 +393,12 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
     Mole fraction specifically, and not the mechanism's activity basis: the activity
     basis is an internal convention that fixes the units of the rate constants, while
     the mole fraction is what the instrument reports. Returning the latter is what
-    lets `fit.py` score an axial model and a gradientless one against the same
-    measured trace without knowing which reactor ran -- and the gradientless path
+    lets `fit.py` score an axial model and a differential one against the same
+    measured trace without knowing which reactor ran -- and the differential path
     already predicts a mole fraction.
 
     The mechanism is not built in: `compile_rhs` is reused verbatim from the
-    gradientless path, so adding a step or un-reversing one costs nothing here either.
+    differential path, so adding a step or un-reversing one costs nothing here either.
     """
     if velocity not in VELOCITY_MODES:
         raise ValueError(

@@ -326,7 +326,7 @@ def test_coverage_is_strongly_non_uniform_once_the_pulses_start(ref, bed,
                                                                 psu_mechanism):
     """The whole reason this module exists.
 
-    A gradientless model asserts one coverage for the entire bed. If the axial model
+    A differential model asserts one coverage for the entire bed. If the axial model
     agreed, it would be an expensive way to reach the same answer -- so the size of
     the gradient is the thing to measure, and it is not a correction: CO* spans about
     0.4 of a monolayer between inlet and outlet at the peak of a pulse. The inlet

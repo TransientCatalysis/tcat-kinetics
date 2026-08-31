@@ -117,7 +117,7 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     is 0.1135 s between CO2 and CO, and it is not a rounding error: measured
     2026-08-31 at a fixed parameter vector on a 9 s window, rolling the observed
     channel back by the 2 samples the stagger amounts to took CO2 R2 from 0.688
-    to 0.834, with a sharp peak there and nowhere else. Every gradientless fit
+    to 0.834, with a sharp peak there and nowhere else. Every differential fit
     in this tree was absorbing that lag into its rate constants.
 
     The axial path never had this: `axial_fit.axial_run_from` keeps each
@@ -337,7 +337,7 @@ def axial_channels(document: dict, table: dict, species) -> dict:
 def axial_censoring(document: dict, table: dict, species: str):
     """(mask, bound) for one channel, on that channel's OWN stamps.
 
-    Far simpler than the gradientless `_censoring_for`, and deliberately: with no
+    Far simpler than the differential `_censoring_for`, and deliberately: with no
     resampling there is no conservative mask-propagation question. The flag column
     is aligned row-for-row with the channel it flags.
     """

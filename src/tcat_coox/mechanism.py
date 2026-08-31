@@ -276,14 +276,14 @@ REACTOR_DISPERSION_TAG = "edwards-richardson-fuller-wilke"
 
 
 def spec_reactor(mech) -> dict | None:
-    """The specification's reactor block, or None for the gradientless treatment.
+    """The specification's reactor block, or None for the differential treatment.
 
     The reactor model is a property of the HYPOTHESIS, not of the fitting code. A
     rate constant fitted in a dispersed bed is not the same quantity as one fitted at
     a point -- the axial coverage gradient is large here, about 0.4 of a monolayer in
     CO* across the bed at the peak of a pulse -- so the two cannot share an artifact
     id. A spec carrying this block asks for the bed; a spec without it keeps today's
-    gradientless meaning, unchanged and bit-identical.
+    differential meaning, unchanged and bit-identical.
 
     Mirrors `campaign.spec_thermodynamics`, including its refusals: naming a
     correlation set this implementation does not compute from is an error, not a
@@ -296,7 +296,7 @@ def spec_reactor(mech) -> dict | None:
     if kind not in REACTOR_KINDS:
         raise ValueError(
             f"{mech.spec_id} asks for reactor kind {kind!r}; this spoke implements "
-            f"{list(REACTOR_KINDS)}. The gradientless treatment is the ABSENCE of a "
+            f"{list(REACTOR_KINDS)}. The differential treatment is the ABSENCE of a "
             "reactor block, not a kind."
         )
     dispersion = block.get("dispersion", REACTOR_DISPERSION_TAG)

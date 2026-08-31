@@ -247,7 +247,7 @@ def compile_integrator(mech):
 
     `integrate(k, y, dt, theta0)` returns ``(trajectory, newton_residual_max)``;
     `y` is (n_grid, n_gas) measured mole fractions -- the catalyst is taken to
-    see the outlet composition, a gradientless reactor. The second element is
+    see the outlet composition, a differential reactor. The second element is
     the worst backward-Euler residual over the whole trajectory: the
     convergence certificate for every implicit solve, surfaced so an
     unconverged step degrades loudly instead of silently.

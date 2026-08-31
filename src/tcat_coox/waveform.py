@@ -76,7 +76,7 @@ def synthesize(mech, parameters: dict, base_conditions: dict, dt: float) -> np.n
     The modulated species follows the smoothed PRBS between `low_mol_frac` and
     `high_mol_frac`; every other gas the mechanism names is held at its
     `base_conditions.feed_mol_frac` value (absent means zero, which is correct
-    for a product). Gradientless-reactor convention, matching the fit: the
+    for a product). Differential-reactor convention, matching the fit: the
     catalyst sees this composition directly.
     """
     wave = parameters["waveform"]
