@@ -108,20 +108,46 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     zero, which is correct for a product that starts absent and is the honest
     failure mode for anything else -- it shows up immediately as a bad fit rather
     than as a silently wrong column.
+
+    **Every channel is resampled onto ONE grid**, spanning the interval all of
+    them cover. This used to be one `resample` call per channel, each building
+    its own grid from its own first stamp -- so index `i` meant a DIFFERENT
+    absolute time in each column, and the fitted channel sat against the driving
+    ones with a constant offset equal to the mass-stagger. On this campaign that
+    is 0.1135 s between CO2 and CO, and it is not a rounding error: measured
+    2026-08-31 at a fixed parameter vector on a 9 s window, rolling the observed
+    channel back by the 2 samples the stagger amounts to took CO2 R2 from 0.688
+    to 0.834, with a sharp peak there and nowhere else. Every gradientless fit
+    in this tree was absorbing that lag into its rate constants.
+
+    The axial path never had this: `axial_fit.axial_run_from` keeps each
+    channel's own stamps and interpolates the model to them, which is why the
+    two paths disagreed about a rate constant by more than the reactor model
+    accounts for.
     """
     temperature = temperature_K(document)
-    resampled = {}
-    for species, (t_col, y_col) in SPECIES_CHANNELS.items():
-        if t_col in table and y_col in table:
-            _, values = resample(table[t_col], table[y_col], dt)
-            resampled[species] = values
+    present = {species: (np.asarray(table[t_col], dtype=float),
+                         np.asarray(table[y_col], dtype=float))
+               for species, (t_col, y_col) in SPECIES_CHANNELS.items()
+               if t_col in table and y_col in table}
 
-    if observed_species not in resampled:
+    if observed_species not in present:
         raise ValueError(
             f"dataset {document.get('dataset_id')} has no {observed_species} channel "
-            f"to fit against; it carries {sorted(resampled)}"
+            f"to fit against; it carries {sorted(present)}"
         )
-    n = min(len(v) for v in resampled.values())
+    # The common span: start where the LAST channel starts, end where the FIRST
+    # one ends. Extrapolating instead would invent the very samples the
+    # alignment depends on.
+    grid = np.arange(max(t[0] for t, _v in present.values()),
+                     min(t[-1] for t, _v in present.values()), dt)
+    if len(grid) == 0:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')}: the channels' time spans do "
+            f"not overlap by even one step of {dt} s")
+    resampled = {species: np.interp(grid, t, v)
+                 for species, (t, v) in present.items()}
+    n = len(grid)
 
     columns = []
     for species in mech.gas:
@@ -140,8 +166,7 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     # policies differed only through interpolation and a comparison between them
     # measured nothing. Any clamping of the fit target is a censoring decision and
     # belongs to the calibration step, where it is declared and flagged.
-    censored, bound = _censoring_for(document, table, resampled, observed_species,
-                                    dt, n)
+    censored, bound = _censoring_for(document, table, observed_species, grid)
     return Run(
         label=document.get("dataset_id", "run"),
         temperature_K=temperature,
@@ -154,7 +179,7 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     )
 
 
-def _censoring_for(document, table, resampled, observed_species, dt, n):
+def _censoring_for(document, table, observed_species, grid):
     """The censoring mask for the fitted channel, on the integrator's grid.
 
     CONSERVATIVE: a grid point counts as censored only when BOTH source samples
@@ -187,7 +212,10 @@ def _censoring_for(document, table, resampled, observed_species, dt, n):
     time_column = SPECIES_CHANNELS[observed_species][0]
     source_t = np.asarray(table[time_column], dtype=float)
     flags = np.asarray(table[flag_column], dtype=float) > 0.5
-    grid = np.arange(source_t[0], source_t[-1], dt)[:n]
+    # `grid` is passed in rather than rebuilt: the mask and the values it
+    # describes must sit on the SAME grid, and rebuilding it here from this
+    # channel's own first stamp is exactly the per-channel-clock error that
+    # `run_from` now avoids.
     upper = np.clip(np.searchsorted(source_t, grid), 0, len(flags) - 1)
     lower = np.clip(upper - 1, 0, len(flags) - 1)
     return flags[lower] & flags[upper], float(censoring.get("lower_bound", 0.0))
