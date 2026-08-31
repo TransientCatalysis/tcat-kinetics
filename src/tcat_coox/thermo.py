@@ -100,6 +100,77 @@ SPECIES = {
 }
 
 
+# --------------------------------------------------------------------------- #
+# Transition-state prefactor anchors
+#
+# Fitting (log10A, Ea) leaves the prefactor's MAGNITUDE and its temperature
+# dependence both free, which is why a 14-decade box is the only statement
+# available about it -- and why an optimiser can park a prefactor on that box's
+# ceiling at a value transition-state theory forbids. Anchoring the prefactor
+# instead and fitting the ENTROPY of activation says the same thing in
+# coordinates where the physics is expressible:
+#
+#     k(T) = A_anchor(T) * exp(dS#/R) * exp(-dH#/RT)
+#
+# dS# = 0 is then textbook TST, and a sign constraint on dS# is a physical
+# statement rather than a numerical guardrail.
+# --------------------------------------------------------------------------- #
+
+#: Boltzmann and Planck constants (CODATA 2018, exact SI definitions).
+BOLTZMANN_J_PER_K = 1.380649e-23
+PLANCK_J_S = 6.62607015e-34
+ATOMIC_MASS_KG = 1.66053906660e-27
+
+#: Molar masses (g/mol) of the gas species this module tabulates.
+MOLAR_MASS = {"CO": 28.0101, "O2": 31.9988, "CO2": 44.0095, "Ar": 39.948,
+              "He": 4.002602}
+
+#: Area per active site, m^2. **The one assumption in the adsorption anchor**,
+#: and it is declared rather than computed because nothing in the record
+#: measures it: the manifest gives a site density per unit MASS, and converting
+#: that to a density per unit AREA needs a specific surface area this campaign
+#: never reported. 1e-19 m^2 is ~10 A^2, the conventional single-site area, and
+#: it is what puts the collision-limited ceiling at the 10^8.1-8.4 this project
+#: already published. A specification may override it; the value it used is
+#: part of what its fit means, so it is recorded in the spec rather than here.
+SITE_AREA_M2 = 1.0e-19
+
+
+def eyring_prefactor_log10(temperature_K: float) -> float:
+    """log10(kT/h): the transition-state prefactor for a SURFACE step, per second.
+
+    Exact given the temperature -- no assumption, no fitted content. 10^12.98 at
+    459 K, which is the ceiling this project's bounds work already argued for
+    every surface elementary step; that ceiling IS this anchor at dS# = 0.
+    """
+    return float(np.log10(BOLTZMANN_J_PER_K * float(temperature_K) / PLANCK_J_S))
+
+
+def collision_prefactor_log10(species: str, temperature_K: float, *,
+                              pressure_Pa: float = AMBIENT_PRESSURE_PA,
+                              site_area_m2: float = SITE_AREA_M2) -> float:
+    """log10 of the collision-limited adsorption prefactor for `species`.
+
+    Per site, per unit MOLE FRACTION, per second -- the basis these constants
+    use. The impingement flux at unit sticking is ``P / sqrt(2 pi m kT)`` per
+    unit area per unit mole fraction (Hertz-Knudsen); multiplying by the area
+    per site gives a per-site rate.
+
+    Its temperature dependence is exactly ``T^-1/2`` at fixed pressure, which
+    is the half of this the Arrhenius parameterisation could not express: there,
+    a fitted constant prefactor absorbs whatever the true T-dependence is and
+    reports the residue as a barrier.
+    """
+    if species not in MOLAR_MASS:
+        raise KeyError(
+            f"no molar mass for {species!r}; this module tabulates "
+            f"{sorted(MOLAR_MASS)} and the collision anchor needs the mass")
+    mass_kg = MOLAR_MASS[species] * 1.0e-3 / 6.02214076e23
+    flux = float(pressure_Pa) / np.sqrt(
+        2.0 * np.pi * mass_kg * BOLTZMANN_J_PER_K * float(temperature_K))
+    return float(np.log10(flux * float(site_area_m2)))
+
+
 def _coefficients(species: str, temperature_K: float) -> dict:
     """The Shomate set covering this temperature. REFUSES to extrapolate.
 
