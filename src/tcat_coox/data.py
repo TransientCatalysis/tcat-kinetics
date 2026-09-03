@@ -166,35 +166,68 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     # policies differed only through interpolation and a comparison between them
     # measured nothing. Any clamping of the fit target is a censoring decision and
     # belongs to the calibration step, where it is declared and flagged.
-    censored, bound = _censoring_for(document, table, observed_species, grid)
+    # THE OBSERVED CHANNEL KEEPS ITS OWN STAMPS. The driving channels are
+    # resampled onto the integrator grid because the integrator needs a value at
+    # every step; the FITTED channel is not, because the residual should have one
+    # entry per measurement and the model can be interpolated down to it.
+    #
+    # Resampling the fitted channel up onto the grid instead -- which this did
+    # until 2026-09-03 -- has two consequences, both measured on B29. (a) The
+    # objective becomes a function of `dt`: at dt=0.05 a 933-sample run scores
+    # 5,268 residual points and at dt=0.01 it scores 26,340, so refining the step
+    # changes what is being minimised rather than only how accurately it is
+    # integrated. That is why the fitted constants moved a median 1.5 decades
+    # across a dt sweep while mean R2 moved 0.007. (b) Replicating each datum ~m
+    # times leaves s^2 alone but scales J^T J by m, so every standard error came
+    # out sqrt(m) too small -- 2.4x at dt=0.05, 5.3x at dt=0.01.
+    #
+    # The companion notebook had this right from the start, and so does this
+    # tree's own axial path (`axial_fit.axial_run_from`). The one-grid rule of
+    # fragile point 25 is UNCHANGED and still load-bearing: it is about the
+    # DRIVING channels sharing a clock with each other, which they still do.
+    t_obs, v_obs = present[observed_species]
+    inside = (t_obs >= grid[0]) & (t_obs <= grid[-1])
+    if inside.sum() < 16:
+        raise ValueError(
+            f"dataset {document.get('dataset_id')}: only {int(inside.sum())} "
+            f"{observed_species} samples fall inside the span every channel covers; "
+            "too few to fit")
+
+    censored, bound = _censoring_for(document, table, observed_species, t_obs[inside])
     return Run(
         label=document.get("dataset_id", "run"),
         temperature_K=temperature,
         dt=dt,
         y=np.stack(columns, axis=1),
-        observed=resampled[observed_species][:n],
+        observed=v_obs[inside],
         observed_species=observed_species,
         censored=censored,
         censoring_bound=bound,
+        grid_t=grid,
+        observed_t=t_obs[inside],
     )
 
 
-def _censoring_for(document, table, observed_species, grid):
-    """The censoring mask for the fitted channel, on the integrator's grid.
+def _censoring_for(document, table, observed_species, target_t):
+    """The censoring mask for the fitted channel, at the times it is scored on.
 
-    CONSERVATIVE: a grid point counts as censored only when BOTH source samples
-    bracketing it were censored. The observed values are resampled by linear
-    interpolation, so a grid point sitting between a clamped sample and an
-    unclamped one carries a value strictly above the bound -- it is a genuine
-    partial measurement, not a bound, and marking it censored would be a lie
-    about that value.
+    Since 2026-09-03 `target_t` is the fitted channel's OWN sample stamps, so
+    this is an exact per-sample lookup and no resampling happens at all. That
+    removes a whole class of defect rather than guarding against it: a mask and
+    the values it describes can no longer be resampled incompatibly, because
+    neither is resampled.
 
-    An earlier version used nearest neighbour, and the error it produced was
-    visible: the one-sided objective came out LARGER than the plain sum of
-    squares at the same parameters, which is impossible when every one-sided
-    residual is bounded by its plain counterpart. The cause was exactly this --
-    points flagged as bounds while holding interpolated values above the bound.
-    A mask and the values it describes have to be resampled compatibly.
+    The bracketing rule below is kept for the case where a caller scores on
+    times that are not the source stamps. CONSERVATIVE: a target time counts as
+    censored only when BOTH source samples bracketing it were censored, because
+    a point between a clamped sample and an unclamped one carries a value
+    strictly above the bound -- a genuine partial measurement, not a bound.
+
+    An earlier version used nearest neighbour, and the error was visible: the
+    one-sided objective came out LARGER than the plain sum of squares at the same
+    parameters, which is impossible when every one-sided residual is bounded by
+    its plain counterpart. The cause was points flagged as bounds while holding
+    interpolated values above the bound.
     """
     channel = (document.get("channels") or {}).get(
         SPECIES_CHANNELS[observed_species][1]) or {}
@@ -212,11 +245,11 @@ def _censoring_for(document, table, observed_species, grid):
     time_column = SPECIES_CHANNELS[observed_species][0]
     source_t = np.asarray(table[time_column], dtype=float)
     flags = np.asarray(table[flag_column], dtype=float) > 0.5
-    # `grid` is passed in rather than rebuilt: the mask and the values it
-    # describes must sit on the SAME grid, and rebuilding it here from this
+    # `target_t` is passed in rather than rebuilt: the mask and the values it
+    # describes must sit on the SAME times, and rebuilding them here from this
     # channel's own first stamp is exactly the per-channel-clock error that
-    # `run_from` now avoids.
-    upper = np.clip(np.searchsorted(source_t, grid), 0, len(flags) - 1)
+    # `run_from` avoids.
+    upper = np.clip(np.searchsorted(source_t, target_t), 0, len(flags) - 1)
     lower = np.clip(upper - 1, 0, len(flags) - 1)
     return flags[lower] & flags[upper], float(censoring.get("lower_bound", 0.0))
 
