@@ -121,7 +121,7 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
                                 velocity: str = "psu-variable",
                                 rate_basis: str = "per-catalyst-mass",
                                 inlet_knots=None, inlet_table=None,
-                                max_steps: int = 4_000_000):
+                                max_steps: int = 400_000):
     """``(integrate, outlet)`` with the bed's signatures, on Kvaerno5.
 
     `integrate(k, inlet, theta0, c0)` takes the inlet ON THE CALLER'S GRID
@@ -132,6 +132,12 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
     given, are the times where the inlet table is only C0 -- PSU's `tR` -- and
     become forced step boundaries; without them the controller finds the kinks
     itself at the cost of rejected steps.
+
+    `max_steps` bounds the solve; with `throw=False` a solve that exhausts it
+    returns +inf in the certificate slot instead of raising, and a fitter treats
+    that start as failed. 400k steps is ~50x what a converged 260 s record needs
+    at rtol 1e-6; a start that needs more is in a regime the model should not be
+    fitted in, and letting it run to millions of steps only makes that slow.
 
     `inlet_table=(t, c)` replaces the grid table inside the right-hand side by a
     sparse one (PSU's 1305 `tR` knots, say): a table on a 2 ms grid has a kink at
