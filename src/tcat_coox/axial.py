@@ -542,6 +542,17 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
             c_new = c_new.at[1:].add(dt * expansion(c))
         return c_new, theta_new, jnp.max(res)
 
+    def advance(k, carry, inlet_mid):
+        """One Strang step: transport half, node-local reaction, transport half."""
+        c, theta, worst = carry
+        c = transport_half(c, inlet_mid)
+        # Node 0 is the Dirichlet inlet and carries no gas unknown, but it does
+        # carry catalyst, so its coverage still evolves against the inlet gas.
+        c_full = jnp.vstack([inlet_mid[None, :], c])
+        c_full, theta, res = react(c_full, theta, k)
+        c = transport_half(c_full[1:], inlet_mid)
+        return c, theta, jnp.maximum(worst, res)
+
     @jax.jit
     def integrate(k, inlet, theta0, c0):
         """inlet is (n_step, n_gas) CONCENTRATIONS at node 0.
@@ -553,19 +564,48 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
-            c, theta, worst = carry
-            c = transport_half(c, inlet_mid)
-            # Node 0 is the Dirichlet inlet and carries no gas unknown, but it does
-            # carry catalyst, so its coverage still evolves against the inlet gas.
-            c_full = jnp.vstack([inlet_mid[None, :], c])
-            c_full, theta, res = react(c_full, theta, k)
-            c = transport_half(c_full[1:], inlet_mid)
-            return (c, theta, jnp.maximum(worst, res)), (c, theta)
+            c, theta, worst = advance(k, carry, inlet_mid)
+            return (c, theta, worst), (c, theta)
 
         (_, _, worst), (cs, thetas) = jax.lax.scan(body, (c0, theta0, 0.0), mid)
         return (jnp.concatenate([c0[None, ...], cs]),
                 jnp.concatenate([theta0[None, ...], thetas]),
                 worst)
+
+    @jax.jit
+    def integrate_outlet(k, inlet, theta0, c0):
+        """The same trajectory, stacking only the outlet node's gas.
+
+        A fit scores the outlet and nothing else, yet `integrate` stacks the whole
+        (n_step, n_node, n_species) gas and coverage fields -- and `jacfwd` carries
+        one copy per tangent. Same `advance`, same carry, same arithmetic; only
+        what the scan writes out differs, so the outlet trace is bit-identical to
+        `integrate(...)[0][:, -1, :]` (the golden test holds it there).
+
+        Returns ``(outlet concentrations (n_step, n_gas), newton_residual_max)``.
+        """
+        mid = 0.5 * (inlet[1:] + inlet[:-1])
+
+        def body(carry, inlet_mid):
+            c, theta, worst = advance(k, carry, inlet_mid)
+            return (c, theta, worst), c[-1]
+
+        (_, _, worst), last = jax.lax.scan(body, (c0, theta0, 0.0), mid)
+        return jnp.concatenate([c0[-1][None, :], last]), worst
+
+    @jax.jit
+    def outlet_all(k, inlet, theta0, c0):
+        """Outlet MOLE FRACTION of every gas species, ``(n_step, n_gas)``, from ONE
+        integration that keeps only the outlet row.
+
+        Built once per compiled integrator and exposed as ``outlet.all``. A fitter
+        scoring CO and CO2 used to call ``outlet`` twice and integrate the whole
+        trajectory twice -- and each call built a fresh ``jax.jit`` wrapper, so it
+        re-traced as well. Slicing one array is bit-identical to what the two
+        calls returned (the golden test proves it) and costs one trajectory.
+        """
+        last, _ = integrate_outlet(k, inlet, theta0, c0)
+        return last / c_total
 
     def outlet(k, inlet, theta0, c0, species):
         if species not in index:
@@ -575,13 +615,10 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
             )
         column = index[species]
 
-        @jax.jit
-        def _run(k, inlet, theta0, c0):
-            gas, _, _ = integrate(k, inlet, theta0, c0)
-            return gas[:, -1, column] / c_total
+        return outlet_all(k, inlet, theta0, c0)[:, column]
 
-        return _run(k, inlet, theta0, c0)
-
+    outlet.all = outlet_all
+    outlet.with_certificate = integrate_outlet
     return integrate, outlet
 
 
@@ -795,6 +832,20 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
 
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
+    @jax.jit
+    def outlet_all(k, inlet, theta0, c0):
+        """Outlet MOLE FRACTION of every gas species, ``(n_step, n_gas)``, from ONE
+        integration.
+
+        Built once per compiled integrator and exposed as ``outlet.all``. A fitter
+        scoring CO and CO2 used to call ``outlet`` twice and integrate the whole
+        trajectory twice -- and each call built a fresh ``jax.jit`` wrapper, so it
+        re-traced as well. Slicing one array is bit-identical to what the two
+        calls returned (the golden test proves it) and costs one trajectory.
+        """
+        gas, _, _ = integrate(k, inlet, theta0, c0)
+        return gas[:, -1, :] / c_total
+
     def outlet(k, inlet, theta0, c0, species):
         if species not in gas_index:
             raise ValueError(
@@ -803,13 +854,9 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
             )
         column = gas_index[species]
 
-        @jax.jit
-        def _run(k, inlet, theta0, c0):
-            gas, _, _ = integrate(k, inlet, theta0, c0)
-            return gas[:, -1, column] / c_total
+        return outlet_all(k, inlet, theta0, c0)[:, column]
 
-        return _run(k, inlet, theta0, c0)
-
+    outlet.all = outlet_all
     return integrate, outlet
 
 
@@ -959,6 +1006,20 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
 
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
+    @jax.jit
+    def outlet_all(k, inlet, theta0, c0):
+        """Outlet MOLE FRACTION of every gas species, ``(n_step, n_gas)``, from ONE
+        integration.
+
+        Built once per compiled integrator and exposed as ``outlet.all``. A fitter
+        scoring CO and CO2 used to call ``outlet`` twice and integrate the whole
+        trajectory twice -- and each call built a fresh ``jax.jit`` wrapper, so it
+        re-traced as well. Slicing one array is bit-identical to what the two
+        calls returned (the golden test proves it) and costs one trajectory.
+        """
+        gas, _, _ = integrate(k, inlet, theta0, c0)
+        return gas[:, -1, :] / c_total
+
     def outlet(k, inlet, theta0, c0, species):
         if species not in gas_index:
             raise ValueError(
@@ -967,11 +1028,7 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
             )
         column = gas_index[species]
 
-        @jax.jit
-        def _run(k, inlet, theta0, c0):
-            gas, _, _ = integrate(k, inlet, theta0, c0)
-            return gas[:, -1, column] / c_total
+        return outlet_all(k, inlet, theta0, c0)[:, column]
 
-        return _run(k, inlet, theta0, c0)
-
+    outlet.all = outlet_all
     return integrate, outlet
