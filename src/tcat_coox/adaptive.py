@@ -23,6 +23,19 @@ carries the tolerance, because a different tolerance is a different computation.
 
 from __future__ import annotations
 
+import os
+
+# A FAILED INNER SOLVE MUST NOT KILL THE FIT. diffrax's `throw=False` covers the
+# integrator's own step failures, but Kvaerno5's implicit stage solve is an
+# optimistix/lineax solve whose failures are raised by equinox through
+# `jax.pure_callback` -- so at a wild parameter vector an optimiser trying its
+# third multistart got `_EquinoxRuntimeError: A linear solver returned non-finite
+# output` and the whole run died (measured 2026-09-03 on the estimability sweep).
+# `nan` makes the same failure return NaN, which every fitter here already
+# tolerates: a non-finite residual fails that start and the search moves on.
+# Read by equinox AT IMPORT, so it is set here, before diffrax pulls equinox in.
+os.environ.setdefault("EQX_ON_ERROR", "nan")
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -31,6 +44,35 @@ from .axial import Bed, AxialGrid, RATE_BASES, VELOCITY_MODES, transport_matrix
 from .integrate import compile_rhs
 
 SOLVER_FAMILY = "kvaerno5-diffrax"
+
+
+def _fail_soft() -> None:
+    """Make equinox return NaN from a failed solve instead of raising.
+
+    The environment variable above only works if nothing imported equinox first,
+    and that is not something this module can guarantee -- a caller that imports
+    `diffrax` before `tcat_coox.adaptive` (a test file's `importorskip`, say) gets
+    the raising mode and then one bad multistart takes the whole fit down.
+
+    So the mode is also set directly. `equinox._errors` resolves it PER CALL from
+    its own module global (`if on_error == "default": on_error = EQX_ON_ERROR`), so
+    assigning there takes effect for solves that follow, whatever the import order
+    was. It is a third-party private global and this is the one place that touches
+    it: process-local, strictly more forgiving than the default, and stated rather
+    than silent. Refuses if the assignment does not take, because the alternative
+    is a fit that dies hours in.
+    """
+    import equinox
+
+    if getattr(equinox._errors, "EQX_ON_ERROR", "nan") == "raise":
+        equinox._errors.EQX_ON_ERROR = "nan"
+    mode = getattr(equinox._errors, "EQX_ON_ERROR", None)
+    if mode != "nan":
+        raise ValueError(
+            f"equinox is in EQX_ON_ERROR={mode!r} mode, so a failed inner solve "
+            "would raise and take the whole fit down instead of failing one start; "
+            "this spoke could not change it. Set EQX_ON_ERROR=nan in the "
+            "environment before importing diffrax or equinox.")
 
 
 def solver_name(rtol: float) -> str:
@@ -147,6 +189,8 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
     """
     import diffrax
 
+    _fail_soft()
+
     atol = rtol * 1e-3 if atol is None else atol
     F, (n_unk, n_gas, n_node, n_ads) = mol_rhs(mech, bed, grid, operators,
                                               velocity=velocity, rate_basis=rate_basis)
@@ -173,11 +217,17 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
         gas = sol.ys[:, : n_unk * n_gas].reshape(n_step, n_unk, n_gas)
         theta = sol.ys[:, n_unk * n_gas:].reshape(n_step, n_node, n_ads)
         # The certificate slot: rejected steps when the solve succeeded, +inf when
-        # it did not (max_steps exhausted, Newton failure) -- `throw=False` keeps
-        # the failure differentiable-through and silent, so it is surfaced here
-        # the way an unconverged Newton solve is surfaced by the Strang scheme.
+        # it did not -- `throw=False` keeps the failure differentiable-through and
+        # silent, so it is surfaced here the way an unconverged Newton solve is
+        # surfaced by the Strang scheme.
+        #
+        # NON-FINITE OUTPUT COUNTS AS FAILURE. Under EQX_ON_ERROR=nan a failed
+        # stage solve returns NaN while `sol.result` can still read successful and
+        # the rejected-step count stays finite -- so a certificate built on the
+        # status alone would call a NaN trajectory admissible, which is the one
+        # thing this slot exists to prevent.
         rejected = sol.stats["num_rejected_steps"].astype(jnp.float64)
-        ok = sol.result == diffrax.RESULTS.successful
+        ok = (sol.result == diffrax.RESULTS.successful) & jnp.isfinite(sol.ys).all()
         return gas, theta, jnp.where(ok, rejected, jnp.inf)
 
     @jax.jit
