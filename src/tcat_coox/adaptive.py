@@ -158,6 +158,54 @@ def mol_rhs(mech, bed: Bed, grid: AxialGrid, operators: dict, *,
     return F, (n_unk, n_gas, n_node, n_ads)
 
 
+def accepted_step_times(mech, bed: Bed, grid: AxialGrid, operators: dict, k,
+                        inlet, theta0, c0, *, rtol: float = 1e-6,
+                        atol: float | None = None, velocity: str = "psu-variable",
+                        rate_basis: str = "per-catalyst-mass",
+                        inlet_knots=None, max_steps: int = 400_000):
+    """WHERE the controller chose to put its steps, as a diagnostic.
+
+    `compile_kvaerno5_integrator` saves on the CALLER's uniform grid, because
+    that is what a fitter needs. The step locations the controller actually
+    selected are more informative than the count of them: they are the solver's
+    own statement about where this problem is hard, read off the error estimate
+    rather than guessed.
+
+    The use that motivated it: the collocation transcription's accuracy is set by
+    its ELEMENT GRID, and a uniform grid is coarse exactly where an adaptive
+    solver refines. Feeding these times in as element boundaries separates the
+    question "is collocation a different method" from "was collocation given a
+    worse grid" -- which cannot be answered while the two differ in both.
+
+    Purely additive and diagnostic: it mints nothing, no fitter calls it, and it
+    does not change what any existing solver returns. Returns the accepted step
+    times as a 1-D numpy array, first to last.
+    """
+    import diffrax
+
+    _fail_soft()
+    atol = rtol * 1e-3 if atol is None else atol
+    F, _shape = mol_rhs(mech, bed, grid, operators, velocity=velocity,
+                        rate_basis=rate_basis)
+    dt = operators["dt"]
+    jumps = None if inlet_knots is None else jnp.asarray(np.asarray(inlet_knots, float))
+    n_step = np.asarray(inlet).shape[0]
+    times = jnp.arange(n_step) * dt
+    x0 = jnp.concatenate([jnp.asarray(c0).ravel(), jnp.asarray(theta0).ravel()])
+    sol = diffrax.diffeqsolve(
+        diffrax.ODETerm(F), diffrax.Kvaerno5(), t0=0.0, t1=float(times[-1]),
+        dt0=dt / 10.0, y0=x0, args=(jnp.asarray(k), times, jnp.asarray(inlet)),
+        # `steps=True` records every ACCEPTED step; rejected ones never appear,
+        # which is what makes this the grid the solver settled on rather than
+        # the grid it explored.
+        saveat=diffrax.SaveAt(steps=True),
+        stepsize_controller=diffrax.PIDController(rtol=rtol, atol=atol,
+                                                  jump_ts=jumps),
+        max_steps=max_steps, adjoint=diffrax.ForwardMode(), throw=False)
+    ts = np.asarray(sol.ts, dtype=float).ravel()
+    return ts[np.isfinite(ts)]
+
+
 def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict, *,
                                 rtol: float = 1e-6, atol: float | None = None,
                                 velocity: str = "psu-variable",

@@ -127,8 +127,75 @@ def compile_rhs(mech):
 #: residual 6e-13, coverages interior, FD-vs-AD per-column agreement 5e-5,
 #: h-sweep cleanly second-order to 4e-9. Retuning any of these constants
 #: changes what the solver computes: that is a new solver id, never an edit.
-N_PROJECTED = 6
-N_POLISH = 6
+#: THE BUDGET IS PART OF THE SOLVER'S NAME, because changing it changes the
+#: trajectory. 6+6 was validated at `dt*k ~ 2e3` and is NOT enough at the
+#: constants these campaigns actually fit: measured 2026-09-04 on B29 at the
+#: reported per-temperature optima, the worst backward-Euler residual came back
+#: 9.06 / 3.8e-2 / 1.33 / 8.45 / 5.4e-11 at 186-220 C, against the project's own
+#: admissibility threshold of 1e-6. Four of five trajectories were not solutions
+#: of the equations.
+#:
+#: THE CONSEQUENCE IS NOT CONFINED TO DERIVATIVES. An unconverged trajectory is
+#: free to fit the data better than any solution can, and the optimiser finds
+#: that: at 186 C the unconverged point's RSS is 11.8% BELOW the converged one
+#: at the same constants, while at 210 C the converged point is 2.7% better, so
+#: the reported optimum was not even the best available. It also explains why
+#: the AD-vs-FD audit kept disagreeing -- there is no correct derivative of a
+#: trajectory that is not a root, so the IFT tangent linearises a non-solution
+#: while finite differences probe a kink. At the ONE temperature that converged
+#: natively (220 C) the audit returns `ad-verified` with no arbitration at all.
+#:
+#: 20+20 converges to 1e-15 at every temperature and is STABLE at 60+60 (the
+#: measured trajectories are identical), so it is a converged answer rather than
+#: a bigger number.
+NEWTON_BUDGETS = {
+    "backward-euler-damped-6x6": (6, 6),
+    "backward-euler-damped-20x20": (20, 20),
+}
+
+#: The AXIAL bed's budget, pinned to what its own solver name denotes.
+#:
+#: `axial.py` calls `_make_step` for its node-local surface solve, and until
+#: 2026-09-04 it passed no budget and inherited these module globals. Raising
+#: the gradientless default therefore SILENTLY CHANGED THE AXIAL SOLVER while
+#: its declared name -- `backward-euler-damped`, hashed into every axial
+#: artifact id -- stayed the same: one name, two computations, which fragile
+#: point 2 calls the worst failure available here. `tests/test_axial_golden.py`
+#: caught it on the trajectory hash.
+#:
+#: READ THIS NARROWLY. It exists to preserve the IDENTITY of the hashed solver
+#: name `backward-euler-damped` -- to keep it meaning what it has always meant --
+#: and NOT to assert that 6+6 converges on the bed.
+#:
+#: An earlier version of this comment claimed the latter, on the evidence of the
+#: golden fixtures' certificates (1.85e-16, 1.02e-16). That is one fixture at
+#: PSU's published constants and it does not generalise: the PSU
+#: axial-dispersion session measured ELEVEN estimability cells at fitted
+#: constants where not one full fit solves the equations, certificates 1.6e-1 to
+#: 1.3e+05, and refining the grid does not rescue them (2/1/0.5/0.25 ms gives
+#: 165/110/1500/1040 -- neither falling nor monotone -- while the objective moves
+#: under 0.4%). So the bed has a non-solution attractor that a Newton budget
+#: cannot reach; that is what `kvaerno5-diffrax` and fragile 35 are for, and it
+#: is a different defect from the gradientless step's, where 6+6 -> 20+20 took
+#: the residual from 9.06 to 1e-15 and held it at 60+60.
+#:
+#: Whether the bed should keep 6+6 is that campaign's question. What this
+#: constant guarantees is only that answering it is a deliberate act with a new
+#: solver name, rather than a side effect of editing the gradientless default.
+#: The two paths integrate different systems and are entitled to different
+#: budgets; what they are not entitled to is sharing a mutable global.
+AXIAL_NEWTON_BUDGET = (6, 6)
+
+#: The default is the converged one. The 6x6 value is RETAINED and named so
+#: every artifact minted before 2026-09-04 stays reproducible -- that is what a
+#: solver id is for, and deleting it would strand them.
+DEFAULT_SOLVER = "backward-euler-damped-20x20"
+
+#: The worst backward-Euler residual a trajectory may carry and still be read as
+#: a solution. Matches the threshold the axial/PSU chain already gates on.
+NEWTON_ADMISSIBLE = 1e-6
+
+N_PROJECTED, N_POLISH = NEWTON_BUDGETS[DEFAULT_SOLVER]
 
 #: Kept for metadata: the total implicit-solve budget per step.
 N_NEWTON = N_PROJECTED + N_POLISH
@@ -141,8 +208,11 @@ N_NEWTON = N_PROJECTED + N_POLISH
 TRUST_RADIUS = 0.5
 
 
-def _make_step(dtheta_dt):
+def _make_step(dtheta_dt, budget=None):
     """Close a single backward-Euler step over a mechanism's right-hand side.
+
+    ``budget`` is the ``(projected, polish)`` iteration pair from
+    `NEWTON_BUDGETS`; it is part of the solver's identity, never a tuning knob.
 
     Returns a step function ``(theta, y1, k, dt) -> (theta_next, resnorm)``
     where ``resnorm`` is the max-abs backward-Euler residual at the returned
@@ -183,6 +253,8 @@ def _make_step(dtheta_dt):
     and projection kinks only ever moved the warm start within the basin.
     """
 
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+
     def _step(theta, y1, k, dt):
         guess = _project(theta + dt * dtheta_dt(theta, y1, k))
 
@@ -200,8 +272,8 @@ def _make_step(dtheta_dt):
                 damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
                 return x - damp * step, None
 
-            x, _ = jax.lax.scan(projected, x0, None, length=N_PROJECTED)
-            x, _ = jax.lax.scan(polish, x, None, length=N_POLISH)
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
             return x
 
         def tangent_solve(g, y):
@@ -242,7 +314,7 @@ def _project(theta):
     return jnp.where(total > 1.0, theta / total, theta)
 
 
-def compile_integrator(mech):
+def compile_integrator(mech, solver=DEFAULT_SOLVER):
     """Compile ``(integrate, production)`` for one mechanism.
 
     `integrate(k, y, dt, theta0)` returns ``(trajectory, newton_residual_max)``;
@@ -258,7 +330,7 @@ def compile_integrator(mech):
     with two CO2-producing routes is handled without touching this file.
     """
     dtheta_dt, rates = compile_rhs(mech)
-    step_fn = _make_step(dtheta_dt)
+    step_fn = _make_step(dtheta_dt, NEWTON_BUDGETS[solver])
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
     @jax.jit

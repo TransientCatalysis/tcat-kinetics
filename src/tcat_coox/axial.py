@@ -54,7 +54,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import transport as _tr
-from .integrate import _make_step, compile_rhs
+from .integrate import AXIAL_NEWTON_BUDGET, _make_step, compile_rhs
 
 jax.config.update("jax_enable_x64", True)
 
@@ -447,7 +447,7 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
     def surface_rhs(theta, activity, k):
         return dtheta_dt(theta, activity, k) / surface_divisor
 
-    step_surface = jax.vmap(_make_step(surface_rhs), in_axes=(0, 0, None, None))
+    step_surface = jax.vmap(_make_step(surface_rhs, AXIAL_NEWTON_BUDGET), in_axes=(0, 0, None, None))
 
     # Net stoichiometric coefficient of each gas species in each step, derived from
     # the mechanism rather than hard-coded -- a second CO2-producing route needs no
@@ -777,7 +777,7 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
     def surface_rhs(theta, activity, k):
         return dtheta_dt(theta, activity, k) / surface_divisor
 
-    step_surface = jax.vmap(_make_step(surface_rhs), in_axes=(0, 0, None, None))
+    step_surface = jax.vmap(_make_step(surface_rhs, AXIAL_NEWTON_BUDGET), in_axes=(0, 0, None, None))
     affine_nodes = jax.vmap(affine, in_axes=(0, None))
 
     def solve_gas(theta, inlet_row, k):
@@ -965,7 +965,7 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
     def surface_rhs(theta, activity, k):
         return dtheta_dt(theta, activity, k) / surface_divisor
 
-    step_surface = jax.vmap(_make_step(surface_rhs), in_axes=(0, 0, None, None))
+    step_surface = jax.vmap(_make_step(surface_rhs, AXIAL_NEWTON_BUDGET), in_axes=(0, 0, None, None))
     affine_nodes = jax.vmap(affine, in_axes=(0, None))
 
     @jax.jit
