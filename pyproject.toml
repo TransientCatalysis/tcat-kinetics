@@ -25,7 +25,7 @@ dev = ["pytest>=7"]
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-kinetics"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
-"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-analysis-coox"
+"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-campaign-coox"
 
 [tool.setuptools.packages.find]
 where = ["src"]
