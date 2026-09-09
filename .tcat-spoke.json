@@ -1,0 +1,19 @@
+{
+  "standard_version": "0.3.0",
+  "spoke_id": "tcat-kinetics",
+  "kind": "analysis",
+  "name": "tcat-kinetics",
+  "stewards": [
+    {
+      "name": "A. J. Medford",
+      "institution": "Georgia Institute of Technology",
+      "role": "analysis_owner",
+      "github": "ajmedford",
+      "orcid": "0000-0001-8311-9581"
+    }
+  ],
+  "maturity": {
+    "rung": "working"
+  },
+  "notes": "Shared numerics for the TransientCatalysis tool spokes. A library: it computes and mints no artifacts; every tool that imports it declares it, so its source digest folds into that tool's identity."
+}

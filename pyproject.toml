@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tcat-kinetics"
+version = "0.1.0"
+description = "The kinetics library behind the tcat tools: mechanisms, integrators (gradientless, axially dispersed bed, error-controlled), transport, inlet reconstruction, thermochemistry. Mints nothing."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+# The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
+# PyPI -- install them from git first (CI shows the order), or editable from a checkout.
+dependencies = [
+    "tcat-tool-standard>=0.5",
+    "numpy",
+]
+
+[project.optional-dependencies]
+fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8"]
+adaptive = ["diffrax>=0.7"]
+dev = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/TransientCatalysis/tcat-kinetics"
+"Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
+"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-analysis-coox"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "slow: a real fit against real data; minutes, not seconds",
+]
