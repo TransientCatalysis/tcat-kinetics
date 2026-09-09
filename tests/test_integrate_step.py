@@ -19,8 +19,8 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
-from tcat_coox import integrate as it
-from tcat_coox import mechanism as mech_mod
+from tcat_kinetics import integrate as it
+from tcat_kinetics import mechanism as mech_mod
 
 SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
 

@@ -21,10 +21,10 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
-from tcat_coox import axial as ax
-from tcat_coox import inlet as inl
-from tcat_coox import mechanism as mech_mod
-from tcat_coox import transport as tr
+from tcat_kinetics import axial as ax
+from tcat_kinetics import inlet as inl
+from tcat_kinetics import mechanism as mech_mod
+from tcat_kinetics import transport as tr
 
 FIXTURE = Path(__file__).parent / "fixtures" / "psu_b29_t186.npz"
 SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
