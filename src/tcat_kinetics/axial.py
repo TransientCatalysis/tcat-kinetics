@@ -705,13 +705,22 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
                                  rate_basis: str = "per-catalyst-mass"):
     """The quasi-steady-gas axial integrator: march coverages, SOLVE the gas.
 
-    The cqbax reduction with the roles swapped to fit THIS system's timescales.
-    cqbax eliminates fast surface states under a slow gas -- correct for a
-    steady-state PFR. In the PRBS experiment the hierarchy inverts: the gas
-    transits the bed in ~60 ms while the coverages relax over seconds, and the
-    inlet itself is band-limited at the 284 ms scan cycle. So here the COVERAGES
-    are marched (they carry the physics the experiment measures) and the GAS
-    profile is eliminated: at each step the axial transport-reaction balance
+    The cqbax reduction with the roles swapped. It was written on the premise
+    that the gas transits the bed in ~60 ms while the coverages relax over
+    SECONDS, so the gas is the fast state to eliminate. **That premise is false on
+    this bed, and it is why this solver is a measured null** (17-75% of range, not
+    shrinking with dt; `test_the_qss_gas_solver_is_the_measured_null_it_claims_to_be`).
+    Measured 2026-09-27 on PSU's saved B29 186 C trajectory
+    (`tcat-campaign-coox/demo/runs/reconcile_2026-09-27.py`): the surface modes at
+    fixed gas relax in 1-23 ms; the slowest coupled gas-surface mode of a lumped
+    node is ~0.12 s; the site inventory fills in ~8 ms at the CO feed rate; and
+    theta_CO* finishes rising (0.28-0.39 s) BEFORE the inlet CO edge does
+    (0.45-0.90 s). The coverages are slaved to their gas; what is slow is the
+    inlet edge. So eliminating the gas throws away the coupling that sets the
+    response, and the reduction worth trying is the cqbax direction after all
+    (eliminate the fast surface, march the gas). Kept because the null is
+    measured and tested, not because the hierarchy below holds. Here the
+    COVERAGES are marched and the GAS profile is eliminated: at each step the axial transport-reaction balance
     ``0 = A c + b c_in + kappa (q + G a)`` is solved exactly -- and it is LINEAR,
     because every rate is affine in its gas activity at fixed coverages
     (`gas_affine_terms`), so there is no inner Newton and no root to track.
