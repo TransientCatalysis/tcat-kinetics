@@ -58,9 +58,10 @@ def compile_rhs(mech):
     function, which makes this the one refusal that covers them all. The
     gradientless path handles such mechanisms through `compile_dae_rhs`.
     """
-    from .mechanism import require_kinetic_steps
+    from .mechanism import require_kinetic_steps, require_mass_action_rates
 
     require_kinetic_steps(mech, "compile_rhs")
+    require_mass_action_rates(mech, "compile_rhs")
     return _compile_kinetic_part(mech, list(mech.steps))
 
 
@@ -87,7 +88,7 @@ def _compile_kinetic_part(mech, kinetic):
     # over EVERY step, equilibrated ones included: their constraint rows are
     # polynomial for the same reason.
     for step in mech.steps:
-        exponents = [step["sites_left"], step["sites_right"],
+        exponents = [step["sites_left"], step["sites_right"], step["rate_sites"],
                      *step["reactants"].values(), *step["products"].values()]
         for e in exponents:
             if float(e) != int(e):
@@ -96,6 +97,16 @@ def _compile_kinetic_part(mech, kinetic):
                     f"exponent {e!r}; the projection-free implicit step "
                     "requires a polynomial residual (integer site counts and "
                     "stoichiometries)")
+    # A NEGATIVE rate exponent (a step lumped through an equilibrated
+    # intermediate: rate ~ theta_v**-1) is rational, not polynomial, and this
+    # body must never see one: `compile_rhs` refuses it, and the gradientless
+    # path solves such a mechanism through `compile_rational_rhs`, where the
+    # denominator is CLEARED from the residual before Newton sees it.
+    for step in kinetic:
+        if step["rate_sites"] < 0:
+            raise ValueError(
+                f"step {step['name']!r} divides its rate by the vacancy (site exponent "
+                f"{step['rate_sites']}); the mass-action body cannot evaluate it")
 
     def rates(theta, y, k):
         """Rate of progress of each step.
@@ -110,7 +121,7 @@ def _compile_kinetic_part(mech, kinetic):
             fwd = k[step["forward_index"]]
             for idx, stoich in step["reactants"].items():
                 fwd = fwd * theta[idx] ** stoich
-            fwd = fwd * theta_v ** step["sites_left"]
+            fwd = fwd * theta_v ** step["rate_sites"]
             if step["gas_reactant"] is not None:
                 fwd = fwd * y[gas_index[step["gas_reactant"]]]
 
@@ -138,6 +149,147 @@ def _compile_kinetic_part(mech, kinetic):
         return d
 
     return dtheta_dt, rates
+
+
+def compile_rational_rhs(mech):
+    """A mechanism with a lumped step: rates that divide by the vacancy.
+
+    A step lumped through an equilibrated intermediate (`rate_law.site_exponent`
+    < 0) has a rate ~ theta_v**-1: the site the equilibrium released before the
+    slow step. That is the honest limit and it is singular at a full surface,
+    so the SOLVE has to keep the vacancy positive by construction rather than
+    by luck. Clearing the denominator (posing theta_v**p (x - theta) = dt N(x))
+    was tried first and is the wrong trick here: it adds a spurious root
+    manifold at theta_v = 0 that Newton finds from a clean surface at
+    k1 = 10^3.4, because near saturation it weights the true dynamics by
+    theta_v**p and solves N(x) = 0 instead. The trick that fits is the one stiff
+    surface-kinetics solvers use for a positive quantity: carry the vacancy as
+    z = ln theta_v, an unknown of the implicit step beside the coverages, with
+    the site balance exp(z) + sum theta = 1 as an explicit equation. exp is
+    entire, 1/theta_v is exp(-z), Newton cannot cross zero, and there are no
+    extraneous roots -- see `_make_rational_step`.
+
+    Returns ``(dtheta_dt, rates, rates_at)``: the rational right-hand side and
+    per-step rates on the site balance (for production and certificates, on a
+    trajectory whose roots all have theta_v > 0), and ``rates_at(theta,
+    theta_v, y, k)`` with the vacancy supplied, which the step uses.
+    """
+    from .mechanism import require_kinetic_steps
+
+    require_kinetic_steps(mech, "compile_rational_rhs")
+    if not any(s["rate_sites"] < 0 for s in mech.steps):
+        raise ValueError(f"{mech.spec_id} has no lumped step; use compile_rhs")
+    n_ads = len(mech.adsorbates)
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+    for step in mech.steps:
+        for e in (step["sites_left"], step["sites_right"], step["rate_sites"],
+                  *step["reactants"].values(), *step["products"].values()):
+            if float(e) != int(e):
+                raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
+
+    def rates_at(theta, theta_v, y, k):
+        out = []
+        for step in mech.steps:
+            fwd = k[step["forward_index"]]
+            for idx, stoich in step["reactants"].items():
+                fwd = fwd * theta[idx] ** stoich
+            fwd = fwd * theta_v ** step["rate_sites"]
+            if step["gas_reactant"] is not None:
+                fwd = fwd * y[gas_index[step["gas_reactant"]]]
+            if step["reverse_index"] is None:
+                out.append(fwd)
+                continue
+            rev = k[step["reverse_index"]]
+            for idx, stoich in step["products"].items():
+                rev = rev * theta[idx] ** stoich
+            rev = rev * theta_v ** step["sites_right"]
+            if step["gas_product"] is not None:
+                rev = rev * y[gas_index[step["gas_product"]]]
+            out.append(fwd - rev)
+        return jnp.stack(out)
+
+    def stoich_sum(r):
+        d = jnp.zeros(n_ads)
+        for j, step in enumerate(mech.steps):
+            for idx, stoich in step["reactants"].items():
+                d = d.at[idx].add(-stoich * r[j])
+            for idx, stoich in step["products"].items():
+                d = d.at[idx].add(stoich * r[j])
+        return d
+
+    def rates(theta, y, k):
+        return rates_at(theta, 1.0 - jnp.sum(theta), y, k)
+
+    def dtheta_dt(theta, y, k):
+        return stoich_sum(rates(theta, y, k))
+
+    def dtheta_dt_at(theta, theta_v, y, k):
+        return stoich_sum(rates_at(theta, theta_v, y, k))
+
+    return dtheta_dt, rates, dtheta_dt_at
+
+
+#: The vacancy the predictor floors ln theta_v at: 1e-15 of a monolayer, below
+#: anything the data resolves; it seeds the guess only.
+LOG_VACANCY_FLOOR = -34.5
+
+
+def _make_rational_step(dtheta_dt, dtheta_dt_at, n_ads, budget=None):
+    """`_make_step` with the vacancy carried as z = ln theta_v.
+
+    Unknowns ``x = [theta_next, z]``; rows: the backward-Euler balance of every
+    coverage with the vacancy taken as exp(z), and the site balance
+    exp(z) + sum theta_next - 1 = 0. Square, smooth, positive by construction:
+    a globalising iterate can put theta at the simplex edge and z at -30
+    without a single division. The IFT tangent is on the augmented Jacobian
+    and unchanged in kind. The certificate is read on the RATIONAL residual at
+    the site balance, so it is finite exactly when the root is a solution with
+    theta_v > 0 -- the site-balance row makes the two vacancies agree there.
+    """
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+
+    def _step(theta, y1, k, dt):
+        theta_v0 = jnp.maximum(1.0 - jnp.sum(theta), jnp.exp(LOG_VACANCY_FLOOR))
+        theta_guess = _project(theta + dt * dtheta_dt_at(theta, theta_v0, y1, k))
+        z_guess = jnp.log(jnp.maximum(1.0 - jnp.sum(theta_guess), jnp.exp(LOG_VACANCY_FLOOR)))
+        guess = jnp.concatenate([theta_guess, jnp.asarray([z_guess])])
+
+        def residual(x):
+            th, z = x[:n_ads], x[n_ads]
+            theta_v = jnp.exp(z)
+            balance = th - theta - dt * dtheta_dt_at(th, theta_v, y1, k)
+            site = theta_v + jnp.sum(th) - 1.0
+            return jnp.concatenate([balance, jnp.asarray([site])])
+
+        def project(x):
+            return jnp.concatenate([_project(x[:n_ads]),
+                                    jnp.asarray([jnp.clip(x[n_ads], LOG_VACANCY_FLOOR, 0.0)])])
+
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
+
+            def projected(x, _):
+                return project(x - jnp.linalg.solve(jac(x), f(x))), None
+
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            return x
+
+        def tangent_solve(g, y):
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(y)), y)
+
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        th = x[:n_ads]
+        resnorm = jax.lax.stop_gradient(
+            jnp.max(jnp.abs(th - theta - dt * dtheta_dt(th, y1, k))))
+        return th, resnorm
+
+    return _step
 
 
 def compile_dae_rhs(mech):
@@ -534,11 +686,21 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     property of the mechanism, hashed through its specification. For a
     mechanism without such steps this function is what it was, bit for bit.
     """
+    lumped = any(s["rate_sites"] < 0 for s in mech.steps)
+    if mech.equilibrated_steps and lumped:
+        raise ValueError(
+            f"{mech.spec_id} carries both an equilibrated step and a lumped step; the "
+            "cleared-denominator DAE that combines them is a named follow-up. Lump "
+            "after the last equilibration, or equilibrate before the lump.")
     if mech.equilibrated_steps:
         return _compile_dae_integrator(mech, solver)
-
-    dtheta_dt, rates = compile_rhs(mech)
-    step_fn = _make_step(dtheta_dt, NEWTON_BUDGETS[solver])
+    if lumped:
+        dtheta_dt, rates, dtheta_dt_at = compile_rational_rhs(mech)
+        step_fn = _make_rational_step(dtheta_dt, dtheta_dt_at, len(mech.adsorbates),
+                                      NEWTON_BUDGETS[solver])
+    else:
+        dtheta_dt, rates = compile_rhs(mech)
+        step_fn = _make_step(dtheta_dt, NEWTON_BUDGETS[solver])
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
     @jax.jit
@@ -677,6 +839,7 @@ def verify_against_discopt(mech, k, temperature_K, *, segments=None,
 
     from . import mechanism as _mech
 
+    _mech.require_mass_action_rates(mech, "the discopt cross-check (verify_against_discopt)")
     if mech.equilibrated_steps:
         # discopt's evaluator sets kf = kr = 0 for an equilibrated step and
         # imposes no relation (`numeric._reject_equilibrated`), so there is no

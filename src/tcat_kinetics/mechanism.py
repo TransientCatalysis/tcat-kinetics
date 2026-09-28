@@ -98,6 +98,8 @@ class Mechanism:
             extra = ""
             if step.get("constraint"):
                 extra = f"   [{step['constraint']['kind']}]"
+            if step["rate_sites"] != step["sites_left"]:
+                extra += f"   [rate ~ theta_*^{step['rate_sites']}]"
             lines.append(f"    {step['equation'].replace('->', mark)}{extra}")
         return "\n".join(lines)
 
@@ -192,6 +194,13 @@ def from_document(document: dict) -> Mechanism:
             "products": c_right,
             "sites_left": sites_left,
             "sites_right": sites_right,
+            # The power of the vacancy in the FORWARD rate law. Equal to the
+            # free-site count on the left for mass action; a step lumped through
+            # a quasi-equilibrated intermediate declares its own, which can be
+            # negative (a site released in the equilibrium before the slow step
+            # divides the rate). The site BALANCE is unaffected: the vacancy is
+            # the remainder, and `dtheta_dt` never reads this.
+            "rate_sites": int(raw.get("rate_law", {}).get("site_exponent", sites_left)),
             "forward_index": forward_index,
             "reverse_index": reverse_index,
             "equilibrium_index": equilibrium_index,
@@ -225,6 +234,23 @@ def from_document(document: dict) -> Mechanism:
         parameter_transform=document.get("parameter_transform", "none"),
         document=document,
     )
+
+
+def require_mass_action_rates(mech: Mechanism, where: str) -> None:
+    """Refuse a mechanism whose forward rate law is not the equation's mass action.
+
+    A step carrying `rate_law.site_exponent` computes `theta_v ** rate_sites`
+    where the equation implies `theta_v ** sites_left`; a path that reads
+    `sites_left` for the rate would integrate a different model under the same
+    specification id. Today only the gradientless path reads `rate_sites`.
+    """
+    lumped = [s["name"] for s in mech.steps if s["rate_sites"] != s["sites_left"]]
+    if lumped:
+        raise ValueError(
+            f"{mech.spec_id}: {where} computes mass-action rates from the equation, and "
+            f"{lumped} declare a rate_law.site_exponent that differs from it (a step "
+            "lumped through an equilibrated intermediate). Only the gradientless "
+            "integrator reads it.")
 
 
 def require_kinetic_steps(mech: Mechanism, where: str) -> None:
