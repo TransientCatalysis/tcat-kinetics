@@ -105,11 +105,11 @@ def test_the_paths_that_read_the_left_site_count_for_a_rate_refuse_a_lumped_step
     from tcat_kinetics import axial
 
     child = mech_mod.from_document(_lumped_child())
-    with pytest.raises(ValueError, match="rate_law.site_exponent"):
+    with pytest.raises(ValueError, match="rate_law"):
         axial.gas_affine_terms(child)
-    with pytest.raises(ValueError, match="rate_law.site_exponent"):
+    with pytest.raises(ValueError, match="rate_law"):
         it.verify_against_discopt(child, np.ones(child.n_constants), 460.0)
-    with pytest.raises(ValueError, match="rate_law.site_exponent"):
+    with pytest.raises(ValueError, match="rate_law"):
         it.compile_rhs(child)                       # covers the bed and the adaptive solver
 
 
@@ -133,3 +133,71 @@ def test_the_vacancy_is_carried_as_a_log_unknown_so_newton_never_divides_by_zero
         x, resnorm = step(jnp.asarray(start), y1, k, DT)
         assert bool(jnp.isfinite(x).all()) and float(resnorm) < 1e-9, (start, x, float(resnorm))
         assert float(1.0 - jnp.sum(x)) > 0.0, (start, x)
+
+
+# ------------------------------------------------- the Briggs-Haldane denominator
+
+def _bh_child():
+    """CO2* quasi-steady: `CO* + O* -> CO2 + 2 *` with rate k4 theta_CO theta_O / (1 + Q4a theta_*)."""
+    doc = json.loads(PARENT.read_text("utf-8"))
+    doc["mechanism"]["steps"][3] = {
+        "equation": "CO* + O* -> CO2 + 2 *", "reversible": False, "name": "S4+S5 Briggs-Haldane",
+        "rate_law": {"denominator": {"constant_term": 1.0,
+                                     "terms": [{"constant": "Q4a", "factors": {"*": 1}}]}}}
+    del doc["mechanism"]["steps"][4]
+    doc["mechanism"]["adsorbates"] = [a for a in doc["mechanism"]["adsorbates"] if a["name"] != "CO2*"]
+    params = [p for p in doc["free_parameters"] if p["name"] not in ("k_4", "k5", "k_5")]
+    params.insert(7, {"name": "Q4a", "bounds": [-21.0, 21.0]})
+    doc["free_parameters"] = params
+    return doc
+
+
+def test_the_parser_packs_a_denominator_constant_after_its_steps_forward_constant():
+    child = mech_mod.from_document(_bh_child())
+    assert child.constant_names == ("k1", "k_1", "k2", "k_2", "k3", "k_3", "k4", "Q4a")
+    block = child.steps[3]["denominator"]
+    assert block["constant_term"] == 1.0 and block["terms"][0]["slot"] == 7 and block["terms"][0]["sites"] == 1
+    assert "Q4a" in child.describe()
+
+
+def test_the_briggs_haldane_child_is_the_fast_intermediate_limit_of_the_mass_action_parent():
+    """k_4 = Q k5 with k5 -> inf: the parent (S4 reversible, S5 irreversible, CO2* a
+    state) converges to the child on the plain path, denominator bounded, no
+    log-vacancy needed."""
+    parent_doc = json.loads(PARENT.read_text("utf-8"))
+    parent_doc["mechanism"]["steps"][4]["reversible"] = False
+    parent_doc["free_parameters"] = [p for p in parent_doc["free_parameters"] if p["name"] != "k_5"]
+    parent = mech_mod.from_document(parent_doc)
+    child = mech_mod.from_document(_bh_child())
+    Q = 1.5                                                   # log10 (k_4 / k5)
+    child_log10 = {n: LOG10_K[n] for n in child.constant_names if n != "Q4a"}
+    child_log10["Q4a"] = Q
+    kc = 10.0 ** jnp.asarray([child_log10[n] for n in child.constant_names])
+    y = _switching_gas()
+    ic, pc = it.compile_integrator(child)
+    ip, pp = it.compile_integrator(parent)
+    traj_c, worst_c = ic(kc, y, DT, jnp.zeros(3))
+    co2_c = pc(kc, y, DT, jnp.zeros(3), "CO2")
+    assert float(worst_c) < 1e-9
+    gaps = []
+    for m in (3, 5, 7):
+        log10 = {n: LOG10_K[n] for n in parent.constant_names}
+        log10["k5"] = float(m)
+        log10["k_4"] = float(m) + Q
+        kp = 10.0 ** jnp.asarray([log10[n] for n in parent.constant_names])
+        traj_p, worst_p = ip(kp, y, DT, jnp.zeros(4))
+        assert float(worst_p) < 1e-6, (m, float(worst_p))
+        co2_p = pp(kp, y, DT, jnp.zeros(4), "CO2")
+        keep = [parent.adsorbates.index(a) for a in child.adsorbates]
+        gaps.append(float(jnp.max(jnp.abs(traj_p[:, keep] - traj_c))))
+        assert float(jnp.max(jnp.abs(co2_p[1:] - co2_c[1:])) / jnp.max(jnp.abs(co2_c))) < 10.0 ** (1 - m) * 5
+    assert gaps[0] > gaps[1] > gaps[2] and gaps[2] < 1e-4, gaps
+
+
+def test_the_bed_and_the_transcription_refuse_a_denominator_step_while_the_plain_path_takes_it():
+    from tcat_kinetics import axial
+
+    child = mech_mod.from_document(_bh_child())
+    it.compile_rhs(child)                                     # the gradientless body accepts it
+    with pytest.raises(ValueError, match="rate_law"):
+        axial.gas_affine_terms(child)

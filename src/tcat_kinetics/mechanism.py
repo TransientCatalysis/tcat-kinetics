@@ -100,6 +100,9 @@ class Mechanism:
                 extra = f"   [{step['constraint']['kind']}]"
             if step["rate_sites"] != step["sites_left"]:
                 extra += f"   [rate ~ theta_*^{step['rate_sites']}]"
+            if step["denominator"] is not None:
+                extra += "   [/ (" + f"{step['denominator']['constant_term']:g} + " + " + ".join(
+                    t["name"] for t in step["denominator"]["terms"]) + ")]"
             lines.append(f"    {step['equation'].replace('->', mark)}{extra}")
         return "\n".join(lines)
 
@@ -181,6 +184,33 @@ def from_document(document: dict) -> Mechanism:
             if raw["reversible"] and not constraint:
                 reverse_index = len(names)
                 names.append(f"k_{i}")
+        # A rational rate law's denominator constants are FREE parameters,
+        # packed right after the step's own constants so the vector reads in
+        # step order: k4, Q4a, Q4b, k5, ... Each is a ratio of two of the
+        # parent's constants (Briggs-Haldane: k_-4 / k5), so its transform and
+        # bounds follow the free_parameters block like any other.
+        denominator = None
+        rate_law = raw.get("rate_law") or {}
+        if rate_law.get("denominator"):
+            block = rate_law["denominator"]
+            terms = []
+            for term in block["terms"]:
+                slot = len(names)
+                names.append(term["constant"])
+                factors = {}
+                for key, power in term["factors"].items():
+                    if key == "*":
+                        factors["sites"] = int(power)
+                    elif key in adsorbates:
+                        factors.setdefault("adsorbates", {})[adsorbates.index(key)] = int(power)
+                    elif key in gas:
+                        factors["gas"] = (key, int(power))
+                    else:
+                        raise ValueError(
+                            f"step {i}: denominator factor {key!r} is neither an adsorbate, "
+                            "'*' nor a gas species")
+                terms.append({"slot": slot, "name": term["constant"], **factors})
+            denominator = {"constant_term": float(block.get("constant_term", 1.0)), "terms": terms}
 
         steps.append({
             "step_number": i,
@@ -200,7 +230,12 @@ def from_document(document: dict) -> Mechanism:
             # negative (a site released in the equilibrium before the slow step
             # divides the rate). The site BALANCE is unaffected: the vacancy is
             # the remainder, and `dtheta_dt` never reads this.
-            "rate_sites": int(raw.get("rate_law", {}).get("site_exponent", sites_left)),
+            "rate_sites": int(rate_law.get("site_exponent", sites_left)),
+            #: None for mass action; else {constant_term, terms: [{slot, name, sites?,
+            #: adsorbates?, gas?}]} -- the forward rate is divided by
+            #: constant_term + sum k[slot] * factors. Bounded below by
+            #: constant_term for non-negative coverages, hence ordinary to solve.
+            "denominator": denominator,
             "forward_index": forward_index,
             "reverse_index": reverse_index,
             "equilibrium_index": equilibrium_index,
@@ -236,21 +271,24 @@ def from_document(document: dict) -> Mechanism:
     )
 
 
-def require_mass_action_rates(mech: Mechanism, where: str) -> None:
+def require_mass_action_rates(mech: Mechanism, where: str, *, allow_denominator=False) -> None:
     """Refuse a mechanism whose forward rate law is not the equation's mass action.
 
     A step carrying `rate_law.site_exponent` computes `theta_v ** rate_sites`
-    where the equation implies `theta_v ** sites_left`; a path that reads
-    `sites_left` for the rate would integrate a different model under the same
-    specification id. Today only the gradientless path reads `rate_sites`.
+    where the equation implies `theta_v ** sites_left`, and a `rate_law.denominator`
+    divides the rate; a path that reads `sites_left` for the rate would
+    integrate a different model under the same specification id. The
+    gradientless `compile_rhs` accepts a denominator (bounded, ordinary) and
+    refuses a negative exponent, which `compile_rational_rhs` takes.
     """
-    lumped = [s["name"] for s in mech.steps if s["rate_sites"] != s["sites_left"]]
+    lumped = [s["name"] for s in mech.steps
+              if s["rate_sites"] != s["sites_left"]
+              or (s["denominator"] is not None and not allow_denominator)]
     if lumped:
         raise ValueError(
             f"{mech.spec_id}: {where} computes mass-action rates from the equation, and "
-            f"{lumped} declare a rate_law.site_exponent that differs from it (a step "
-            "lumped through an equilibrated intermediate). Only the gradientless "
-            "integrator reads it.")
+            f"{lumped} declare a rate_law (a site exponent or a denominator: a step "
+            "lumped through an intermediate). Only the gradientless integrator reads it.")
 
 
 def require_kinetic_steps(mech: Mechanism, where: str) -> None:

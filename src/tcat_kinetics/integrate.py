@@ -40,6 +40,25 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 
 
+def _denominator_at(step, theta, theta_v, y, k, gas_index):
+    """`constant_term + sum k[slot] * factors` of a rational step, or 1."""
+    block = step["denominator"]
+    if block is None:
+        return 1.0
+    total = block["constant_term"]
+    for term in block["terms"]:
+        value = k[term["slot"]]
+        for idx, power in term.get("adsorbates", {}).items():
+            value = value * theta[idx] ** power
+        if term.get("sites"):
+            value = value * theta_v ** term["sites"]
+        if "gas" in term:
+            name, power = term["gas"]
+            value = value * y[gas_index[name]] ** power
+        total = total + value
+    return total
+
+
 def compile_rhs(mech):
     """Build the coverage right-hand side for ANY microkinetic mechanism.
 
@@ -61,7 +80,7 @@ def compile_rhs(mech):
     from .mechanism import require_kinetic_steps, require_mass_action_rates
 
     require_kinetic_steps(mech, "compile_rhs")
-    require_mass_action_rates(mech, "compile_rhs")
+    require_mass_action_rates(mech, "compile_rhs", allow_denominator=True)
     return _compile_kinetic_part(mech, list(mech.steps))
 
 
@@ -107,6 +126,10 @@ def _compile_kinetic_part(mech, kinetic):
             raise ValueError(
                 f"step {step['name']!r} divides its rate by the vacancy (site exponent "
                 f"{step['rate_sites']}); the mass-action body cannot evaluate it")
+    # A rational DENOMINATOR (a Briggs-Haldane lump, `constant_term + sum Q m`)
+    # is welcome here: bounded below by its constant term for non-negative
+    # coverages, it is as ordinary as mass action for the implicit step, and
+    # a mechanism without one computes exactly what it always did.
 
     def rates(theta, y, k):
         """Rate of progress of each step.
@@ -124,6 +147,8 @@ def _compile_kinetic_part(mech, kinetic):
             fwd = fwd * theta_v ** step["rate_sites"]
             if step["gas_reactant"] is not None:
                 fwd = fwd * y[gas_index[step["gas_reactant"]]]
+            if step["denominator"] is not None:
+                fwd = fwd / _denominator_at(step, theta, theta_v, y, k, gas_index)
 
             if step["reverse_index"] is None:
                 out.append(fwd)
