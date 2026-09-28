@@ -50,6 +50,32 @@ def compile_rhs(mech):
 
     This is what makes switching mechanisms free. Nothing downstream knows how
     many steps there are, which are reversible, or what the species are called.
+
+    A mechanism with quasi-equilibrated steps has no right-hand side in this
+    sense -- their rates are unknowns of an algebraic constraint, not functions
+    of the state -- so it is REFUSED here, by name. Every other integrator in the
+    library (the bed, the error-controlled solver, the gas twin) starts from this
+    function, which makes this the one refusal that covers them all. The
+    gradientless path handles such mechanisms through `compile_dae_rhs`.
+    """
+    from .mechanism import require_kinetic_steps
+
+    require_kinetic_steps(mech, "compile_rhs")
+    return _compile_kinetic_part(mech, list(mech.steps))
+
+
+def _compile_kinetic_part(mech, kinetic):
+    """The mass-action body of `compile_rhs`, over the steps in ``kinetic``.
+
+    Factored so the DAE path can build the kinetic half of its residual from
+    EXACTLY the computation the plain path uses -- same loop, same operation
+    order -- while skipping the equilibrated steps. For a mechanism without
+    equilibrated steps ``kinetic`` is every step and this IS `compile_rhs`; the
+    gradientless golden (`tests/test_gradientless_golden.py`) holds that
+    bit-identical.
+
+    ``rates`` returns one entry per step in ``kinetic``, in that order; the DAE
+    path re-interleaves them with the multipliers in specification order.
     """
     n_ads = len(mech.adsorbates)
     gas_index = {name: i for i, name in enumerate(mech.gas)}
@@ -57,7 +83,9 @@ def compile_rhs(mech):
     # The no-projection Newton in `_make_step` leans on the residual being
     # polynomial in theta: smooth and finite for the slightly negative
     # excursions a damped iterate can make. Integer exponents guarantee that;
-    # a fractional one would make theta**s NaN below zero, silently.
+    # a fractional one would make theta**s NaN below zero, silently. Checked
+    # over EVERY step, equilibrated ones included: their constraint rows are
+    # polynomial for the same reason.
     for step in mech.steps:
         exponents = [step["sites_left"], step["sites_right"],
                      *step["reactants"].values(), *step["products"].values()]
@@ -78,7 +106,7 @@ def compile_rhs(mech):
         """
         theta_v = 1.0 - jnp.sum(theta)
         out = []
-        for step in mech.steps:
+        for step in kinetic:
             fwd = k[step["forward_index"]]
             for idx, stoich in step["reactants"].items():
                 fwd = fwd * theta[idx] ** stoich
@@ -102,7 +130,7 @@ def compile_rhs(mech):
     def dtheta_dt(theta, y, k):
         r = rates(theta, y, k)
         d = jnp.zeros(n_ads)
-        for j, step in enumerate(mech.steps):
+        for j, step in enumerate(kinetic):
             for idx, stoich in step["reactants"].items():
                 d = d.at[idx].add(-stoich * r[j])
             for idx, stoich in step["products"].items():
@@ -110,6 +138,110 @@ def compile_rhs(mech):
         return d
 
     return dtheta_dt, rates
+
+
+def compile_dae_rhs(mech):
+    """The pieces of the index-1 DAE for a mechanism with equilibrated steps.
+
+    Returns ``(rhs_kin, rates_kin, S_eq, constraint)``:
+
+    * ``rhs_kin(theta, y, k)`` and ``rates_kin(theta, y, k)`` -- the mass-action
+      part over the KINETIC steps only, built by `_compile_kinetic_part`;
+    * ``S_eq`` -- (n_ads, n_eq) net adsorbate stoichiometry of each equilibrated
+      step, so the coverage balance is ``dtheta/dt = rhs_kin + S_eq @ r_eq`` with
+      ``r_eq`` the unknown net rates;
+    * ``constraint(theta, y, k)`` -- (n_eq,) the equilibrium relations, zero on
+      the quasi-equilibrium manifold.
+
+    **Quasi-equilibrium is an algebraic constraint, not a rate law.** In the
+    limit k_i, k_-i -> inf at fixed K_i = k_i/k_-i the step's net rate is
+    finite but no longer a function of the state: it is whatever the slow
+    steps require to keep ``K_i * Pf_i(theta, y) = Pr_i(theta, y)`` true, where
+    Pf and Pr are the mass-action products WITHOUT their constants. That is the
+    Michaelis-Menten limit (Transtrum & Qiu 2016) and the species-pooling
+    reduction of Radulescu et al. 2012, stated as a DAE: the rate is a Lagrange
+    multiplier, the relation is the constraint, and with the site balance held
+    by construction the system is index one whenever the equilibrated steps are
+    stoichiometrically independent.
+
+    The constraint is NORMALISED by ``1 + K``: ``(K Pf - Pr) / (1 + K)`` is
+    bounded by ``max(Pf, Pr) <= 1`` for every K, so the backward-Euler
+    certificate `resnorm` -- the max-abs residual over coverage rows AND
+    constraint rows -- stays in coverage units and `NEWTON_ADMISSIBLE` means
+    what it always meant. Without it a K of 1e10 would put the constraint row
+    ten decades above the coverage rows and every solve would read as
+    unconverged. The normaliser is numerical, not physical.
+    """
+    from .mechanism import require_kinetic_steps  # noqa: F401  (the sibling refusal)
+
+    positions = mech.equilibrated_steps
+    if not positions:
+        raise ValueError(f"{mech.spec_id} has no equilibrated step; use compile_rhs")
+    kinetic = [s for i, s in enumerate(mech.steps) if i not in positions]
+    equilibrated = [mech.steps[i] for i in positions]
+    rhs_kin, rates_kin = _compile_kinetic_part(mech, kinetic)
+
+    n_ads = len(mech.adsorbates)
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+
+    S = np.zeros((n_ads, len(equilibrated)))
+    for col, step in enumerate(equilibrated):
+        for idx, stoich in step["reactants"].items():
+            S[idx, col] -= stoich
+        for idx, stoich in step["products"].items():
+            S[idx, col] += stoich
+    # Dependent fast steps (a full cycle equilibrated) leave one multiplier
+    # undetermined -- the augmented Jacobian is structurally singular, and the
+    # equilibrium constants are not independent either (one is the product of
+    # the others). Refuse rather than let Newton find a spurious root.
+    rank = int(np.linalg.matrix_rank(S)) if S.size else 0
+    if rank < len(equilibrated):
+        raise ValueError(
+            f"{mech.spec_id}: the equilibrated steps "
+            f"{[s['name'] for s in equilibrated]} are stoichiometrically dependent "
+            f"(rank {rank} of {len(equilibrated)}); equilibrating a closed cycle "
+            "leaves a multiplier undetermined and its constants are not "
+            "independent. Equilibrate a spanning subset.")
+
+    def constraint(theta, y, k):
+        theta_v = 1.0 - jnp.sum(theta)
+        out = []
+        for step in equilibrated:
+            K = k[step["equilibrium_index"]]
+            pf = 1.0
+            for idx, stoich in step["reactants"].items():
+                pf = pf * theta[idx] ** stoich
+            pf = pf * theta_v ** step["sites_left"]
+            if step["gas_reactant"] is not None:
+                pf = pf * y[gas_index[step["gas_reactant"]]]
+            pr = 1.0
+            for idx, stoich in step["products"].items():
+                pr = pr * theta[idx] ** stoich
+            pr = pr * theta_v ** step["sites_right"]
+            if step["gas_product"] is not None:
+                pr = pr * y[gas_index[step["gas_product"]]]
+            out.append((K * pf - pr) / (1.0 + K))
+        return jnp.stack(out)
+
+    # Index one at the clean surface, where every fit starts: the augmented
+    # Jacobian [[I - dt J_kin, -S], [dg/dtheta, 0]] is nonsingular as dt -> 0
+    # exactly when the Schur block (dg/dtheta) @ S is. A step whose constraint
+    # has ZERO gradient on the clean surface -- both sides squared coverages,
+    # `2 A* <=> 2 B*` -- cannot be started by Newton from there, and refusing at
+    # compile time names it instead of letting the first step return a
+    # non-solution with a loud certificate and no explanation.
+    theta0 = jnp.zeros(n_ads)
+    k_unit = jnp.ones(mech.n_slots)
+    y_unit = jnp.ones(len(mech.gas))
+    schur = np.asarray(jax.jacfwd(constraint)(theta0, y_unit, k_unit)) @ S
+    if int(np.linalg.matrix_rank(schur)) < len(equilibrated):
+        raise ValueError(
+            f"{mech.spec_id}: the equilibrium constraints of "
+            f"{[s['name'] for s in equilibrated]} are singular on the clean surface "
+            "(the DAE is not index one there), so the integrator cannot start from "
+            "the surface every fit starts from")
+
+    return rhs_kin, rates_kin, jnp.asarray(S), constraint
 
 
 #: The two-phase Newton budget, fixed rather than a convergence loop so the
@@ -314,6 +446,73 @@ def _project(theta):
     return jnp.where(total > 1.0, theta / total, theta)
 
 
+def _project_augmented(x, n_ads):
+    """`_project` on the coverage rows; the extents clipped to one monolayer.
+
+    An extent is ``dt * rate`` of an equilibrated step -- how much of a site's
+    worth moved through it in one step -- so no honest value exceeds one in
+    magnitude. Globalisation only, exactly as `_project`.
+    """
+    theta = _project(x[:n_ads])
+    xi = jnp.clip(x[n_ads:], -1.0, 1.0)
+    return jnp.concatenate([theta, xi])
+
+
+def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None):
+    """One backward-Euler step of the index-1 DAE. Same Newton, more unknowns.
+
+    Unknowns are ``x = [theta_next, xi]`` with ``xi_e = dt * r_e`` the EXTENT of
+    each equilibrated step over the step (O(coverage), so `TRUST_RADIUS` and
+    the projection mean the same thing on every row). Rows are the coverage
+    balance -- every species keeps its row, with the equilibrated steps'
+    contribution ``S_eq @ xi`` -- and one constraint row per equilibrated step.
+    The system is square, so `custom_root` and its implicit-function-theorem
+    tangent are used unchanged; the tangent solve is on the augmented Jacobian.
+
+    The extent of the PREVIOUS step seeds the predictor: on a slowly varying
+    forcing the multiplier barely moves, and the projected phase does the rest.
+    A clean surface is not on the equilibrium manifold; backward Euler's first
+    step resolves that (it is L-stable, the algebraic variable jumps), and the
+    certificate says whether it converged.
+
+    Returns ``(theta_next, xi_next, resnorm)``.
+    """
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+
+    def _step(theta, xi, y1, k, dt):
+        theta_guess = _project(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
+        guess = jnp.concatenate([theta_guess, xi])
+
+        def residual(x):
+            th, ext = x[:n_ads], x[n_ads:]
+            balance = th - theta - dt * rhs_kin(th, y1, k) - S_eq @ ext
+            return jnp.concatenate([balance, constraint(th, y1, k)])
+
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
+
+            def projected(x, _):
+                return _project_augmented(x - jnp.linalg.solve(jac(x), f(x)), n_ads), None
+
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            return x
+
+        def tangent_solve(g, y):
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(y)), y)
+
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        resnorm = jax.lax.stop_gradient(jnp.max(jnp.abs(residual(x))))
+        return x[:n_ads], x[n_ads:], resnorm
+
+    return _step
+
+
 def compile_integrator(mech, solver=DEFAULT_SOLVER):
     """Compile ``(integrate, production)`` for one mechanism.
 
@@ -328,7 +527,16 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     rate of one gas species, summed over every step that releases or consumes it.
     Derived from the mechanism rather than hard-coded to one step, so a mechanism
     with two CO2-producing routes is handled without touching this file.
+
+    A mechanism with quasi-equilibrated steps takes the DAE path
+    (`compile_dae_rhs`, `_make_dae_step`) under the SAME solver name: the
+    Newton budget is what the name denotes, and the algebraic rows are a
+    property of the mechanism, hashed through its specification. For a
+    mechanism without such steps this function is what it was, bit for bit.
     """
+    if mech.equilibrated_steps:
+        return _compile_dae_integrator(mech, solver)
+
     dtheta_dt, rates = compile_rhs(mech)
     step_fn = _make_step(dtheta_dt, NEWTON_BUDGETS[solver])
     gas_index = {name: i for i, name in enumerate(mech.gas)}
@@ -373,6 +581,79 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     return integrate, production
 
 
+def _production_coefficients(mech, species):
+    """Net stoichiometric coefficient of one gas species in each step."""
+    if species not in mech.gas:
+        raise ValueError(f"{species!r} is not a gas species of this mechanism "
+                         f"{list(mech.gas)}")
+    coeffs = []
+    for step in mech.steps:
+        c = 0
+        if step["gas_product"] == species:
+            c += 1
+        if step["gas_reactant"] == species:
+            c -= 1
+        coeffs.append(float(c))
+    return jnp.asarray(coeffs)
+
+
+def _compile_dae_integrator(mech, solver):
+    """`compile_integrator` for a mechanism with equilibrated steps.
+
+    Same returned API. `integrate` carries the extents through the scan and
+    drops them; `production` keeps them, because for an equilibrated step the
+    multiplier IS the rate -- there is no rate law to evaluate on the
+    trajectory afterwards. Rates are assembled in specification order so
+    `production`'s stoichiometric sum is the same sum as on the plain path.
+
+    Row 0 of the extents is zero by convention: no step has been taken, and on
+    a surface that is off the manifold the instantaneous rate of a fast step is
+    not defined. A fit never reads the first sample of a run for that reason.
+    """
+    rhs_kin, rates_kin, S_eq, constraint = compile_dae_rhs(mech)
+    n_ads = len(mech.adsorbates)
+    n_eq = len(mech.equilibrated_steps)
+    step_fn = _make_dae_step(rhs_kin, S_eq, constraint, n_ads, NEWTON_BUDGETS[solver])
+    kinetic_positions = [i for i in range(len(mech.steps)) if i not in mech.equilibrated_steps]
+    order = np.argsort(list(kinetic_positions) + list(mech.equilibrated_steps))
+
+    @jax.jit
+    def integrate_full(k, y, dt, theta0):
+        def body(carry, y1):
+            theta, xi, worst = carry
+            nxt, nxi, res = step_fn(theta, xi, y1, k, dt)
+            return (nxt, nxi, jnp.maximum(worst, res)), (nxt, nxi)
+
+        (_, _, worst), (traj, extents) = jax.lax.scan(
+            body, (theta0, jnp.zeros(n_eq), 0.0), y[1:])
+        traj = jnp.vstack([theta0[None, :], traj])
+        extents = jnp.vstack([jnp.zeros((1, n_eq)), extents])
+        return traj, extents, worst
+
+    @jax.jit
+    def integrate(k, y, dt, theta0):
+        traj, _extents, worst = integrate_full(k, y, dt, theta0)
+        return traj, worst
+
+    def production(k, y, dt, theta0, species):
+        coeff = _production_coefficients(mech, species)
+
+        @jax.jit
+        def _run(k, y, dt, theta0):
+            traj, extents, _worst = integrate_full(k, y, dt, theta0)
+
+            def at(theta, y1):
+                return rates_kin(theta, y1, k)
+
+            r_kin = jax.vmap(at)(traj, y)
+            r_all = jnp.concatenate([r_kin, extents / dt], axis=1)[:, order]
+            return r_all @ coeff
+
+        return _run(k, y, dt, theta0)
+
+    return integrate, production
+
+
 def clean_surface(mech):
     return jnp.zeros(len(mech.adsorbates))
 
@@ -395,6 +676,18 @@ def verify_against_discopt(mech, k, temperature_K, *, segments=None,
     import discopt.mkm.numeric as num
 
     from . import mechanism as _mech
+
+    if mech.equilibrated_steps:
+        # discopt's evaluator sets kf = kr = 0 for an equilibrated step and
+        # imposes no relation (`numeric._reject_equilibrated`), so there is no
+        # independent reference to compare against. The DAE path's cross-check
+        # is the LIMIT test in tests/test_equilibrated.py: the parent mechanism
+        # at k_-i = 10^m, k_i = K 10^m, which discopt CAN integrate, converging
+        # to the child as m grows.
+        raise ValueError(
+            f"{mech.spec_id}: discopt cannot integrate quasi-equilibrated steps "
+            f"({[mech.steps[i]['name'] for i in mech.equilibrated_steps]}); verify "
+            "the DAE path against the parent mechanism's large-rate limit instead")
 
     # A free-length vector cannot drive a mechanism with derived slots: JAX
     # clips an out-of-bounds index instead of raising, so the closed step would

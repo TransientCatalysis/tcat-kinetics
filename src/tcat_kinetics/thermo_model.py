@@ -356,6 +356,15 @@ def build(mech, runs, gas_parents, *,
     one.
     """
     _validate_parents(mech, gas_parents)
+    # An equilibrated step COULD live here naturally -- log10 K_e(T) is already
+    # what `log10_constants` computes from the fitted (dH_ads, dS_ads), so the
+    # step would drop its (log10A, Ea) pair and write log10 K into its K slot.
+    # What blocks it is bookkeeping: `fwd_slot` / `rev_slot` are integer arrays
+    # used with `.at[].set`, and a sentinel for "no slot" would wrap to the last
+    # slot silently (fragile 45). Named follow-up; refuse until then.
+    from .mechanism import require_kinetic_steps
+
+    require_kinetic_steps(mech, "the joint thermodynamic model (thermo_model.build)")
     for step in mech.steps:
         if step["reverse_index"] is None:
             raise ValueError(

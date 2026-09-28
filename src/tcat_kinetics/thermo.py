@@ -348,6 +348,15 @@ def closure_map(mech, temperature_K: float, *,
                      and s["constraint"]["kind"] == "thermodynamic_closure"]
     if not closure_steps:
         return None
+    if mech.equilibrated_steps:
+        # A quasi-equilibrated step has no forward/reverse slots to write a
+        # closure equation over. The right extension is one selector row per
+        # equilibrated step (+1 on its K slot, since log10 K = log10 kf - log10
+        # kr), which is a named follow-up; until it exists, refusing is the only
+        # answer that does not put two computations on one id.
+        from .mechanism import require_kinetic_steps
+
+        require_kinetic_steps(mech, "thermodynamic closure (closure_map)")
 
     source = " / ".join(
         sorted({s["constraint"].get("source") or "" for s in closure_steps}))

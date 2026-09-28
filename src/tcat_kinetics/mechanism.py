@@ -22,6 +22,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 #: Where a step's reverse constant comes from when it is not fitted.
+#:
+#: `equilibrated` is different in kind from the other two: it removes BOTH
+#: rate constants and replaces them with one equilibrium constant, and the
+#: step's rate is then whatever keeps the equilibrium relation satisfied -- an
+#: algebraic constraint, not a rate law. Until 2026-09-28 the parser gave such a
+#: step a forward slot and no reverse slot, so the integrator ran it forward-only
+#: and called that quasi-equilibrium. Nothing in the tree used the kind, so no
+#: minted artifact carries that reading; the DAE path in `integrate.py` is what
+#: it means now.
 CONSTRAINED_KINDS = ("thermodynamic_closure", "fixed", "equilibrated")
 
 
@@ -49,6 +58,20 @@ class Mechanism:
     #: integrator sees, but they are not fitted, carry no bounds, and never
     #: appear in a covariance. `thermo.closure_map` computes them.
     derived_names: tuple[str, ...] = ()
+
+    @property
+    def equilibrated_steps(self) -> tuple[int, ...]:
+        """Positions in `steps` of the quasi-equilibrated steps.
+
+        Empty for every mechanism the tree fitted before 2026-09-28. Everything
+        that reads a step's `forward_index` / `reverse_index` branches on this
+        FIRST: an equilibrated step has neither, and under JAX ``k[None]``
+        broadcasts instead of raising (fragile 45), so a consumer that forgets
+        computes a different model with no error. `require_kinetic_steps` is
+        the refusal to call.
+        """
+        return tuple(i for i, s in enumerate(self.steps)
+                     if s["constraint"] and s["constraint"]["kind"] == "equilibrated")
 
     @property
     def n_constants(self) -> int:
@@ -132,13 +155,30 @@ def from_document(document: dict) -> Mechanism:
         g_left, c_left, sites_left = _parse_side(left, adsorbates, gas)
         g_right, c_right, sites_right = _parse_side(right, adsorbates, gas)
 
-        forward_index = len(names)
-        names.append(f"k{i}")
         constraint = raw.get("constraint")
-        reverse_index = None
-        if raw["reversible"] and not constraint:
-            reverse_index = len(names)
-            names.append(f"k_{i}")
+        equilibrium_index = None
+        if constraint and constraint["kind"] == "equilibrated":
+            # A quasi-equilibrated step has no rate constants: k_i and k_-i have
+            # gone to infinity at a fixed ratio, and that ratio is the ONE free
+            # parameter left, packed in step order like the constants it
+            # replaces. It must be a reversible step -- an equilibrium of an
+            # irreversible reaction is not a limit of anything.
+            if not raw["reversible"]:
+                raise ValueError(
+                    f"step {i} ({raw.get('name', equation)!r}) is marked equilibrated "
+                    "but not reversible; quasi-equilibrium is the limit of a REVERSIBLE "
+                    "step's two constants going to infinity at a fixed ratio")
+            forward_index = None
+            reverse_index = None
+            equilibrium_index = len(names)
+            names.append(f"K{i}")
+        else:
+            forward_index = len(names)
+            names.append(f"k{i}")
+            reverse_index = None
+            if raw["reversible"] and not constraint:
+                reverse_index = len(names)
+                names.append(f"k_{i}")
 
         steps.append({
             "step_number": i,
@@ -154,6 +194,7 @@ def from_document(document: dict) -> Mechanism:
             "sites_right": sites_right,
             "forward_index": forward_index,
             "reverse_index": reverse_index,
+            "equilibrium_index": equilibrium_index,
         })
 
     # Second pass: a step whose reverse is fixed by thermodynamic closure gets a
@@ -186,6 +227,27 @@ def from_document(document: dict) -> Mechanism:
     )
 
 
+def require_kinetic_steps(mech: Mechanism, where: str) -> None:
+    """Refuse a mechanism with equilibrated steps, naming them and the caller.
+
+    Every code path that reads `forward_index` / `reverse_index` off a step
+    calls this first unless it implements the equilibrium constraint itself
+    (today: the gradientless DAE path in `integrate.compile_integrator`). The
+    refusal is here rather than at each site so the message is one message.
+    """
+    if not mech.equilibrated_steps:
+        return
+    names = [mech.steps[i]["name"] for i in mech.equilibrated_steps]
+    raise ValueError(
+        f"{mech.spec_id}: {where} does not implement quasi-equilibrated steps, and "
+        f"this mechanism marks {names} equilibrated. The gradientless integrator "
+        "(`compile_integrator` without a reactor block) solves them as an index-1 "
+        "DAE; the axial bed, the error-controlled solver, the simultaneous "
+        "transcription and thermodynamic closure do not yet, and running the "
+        "step forward-only in their place would be a different mechanism under "
+        "the same specification id.")
+
+
 def to_discopt_spec(mech: Mechanism, constants, temperature_K, **gas_fractions) -> dict:
     """Render the mechanism as a discopt-mkm spec at given constants.
 
@@ -207,6 +269,18 @@ def to_discopt_spec(mech: Mechanism, constants, temperature_K, **gas_fractions) 
     have_derived = len(constants) == mech.n_slots
     reactions = []
     for step in mech.steps:
+        if step["equilibrium_index"] is not None:
+            # discopt's spec carries an equilibrated step as `Keq` with no rate
+            # constant; its structural validator accepts it and every numeric
+            # path refuses it (`numeric._reject_equilibrated`), which is the
+            # right division: structure can be checked, the solve is ours.
+            reactions.append({
+                "equation": step["equation"].replace("->", "<=>"),
+                "equilibrated": True,
+                "Keq": float(constants[step["equilibrium_index"]]),
+                "name": step["name"],
+            })
+            continue
         kf = float(constants[step["forward_index"]])
         entry = {"equation": step["equation"], "kf": kf, "name": step["name"]}
         if step["reverse_index"] is not None and (
@@ -214,9 +288,6 @@ def to_discopt_spec(mech: Mechanism, constants, temperature_K, **gas_fractions) 
             kr = float(constants[step["reverse_index"]])
             entry["equation"] = step["equation"].replace("->", "<=>")
             entry["Keq"] = kf / kr if kr else float("inf")
-        elif step["constraint"] and step["constraint"]["kind"] == "equilibrated":
-            entry["equation"] = step["equation"].replace("->", "<=>")
-            entry["equilibrated"] = True
         reactions.append(entry)
 
     body = mech.document["mechanism"]

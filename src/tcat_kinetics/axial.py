@@ -650,6 +650,11 @@ def gas_affine_terms(mech):
     """
     import jax.numpy as jnp
 
+    from .mechanism import require_kinetic_steps
+
+    # Reads the slots directly rather than through `compile_rhs`, so it needs
+    # the refusal itself: an equilibrated step's rate is not affine in anything.
+    require_kinetic_steps(mech, "the quasi-steady gas decomposition (gas_affine_terms)")
     gas_index = {name: i for i, name in enumerate(mech.gas)}
     n_gas = len(mech.gas)
 

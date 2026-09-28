@@ -1,0 +1,311 @@
+"""Quasi-equilibrated steps: the parser, the DAE path, and every refusal.
+
+A step marked `equilibrated` has no rate constants -- k_i and k_-i have gone to
+infinity at a fixed ratio K_i -- and its net rate is the multiplier that keeps
+``K_i * Pf_i = Pr_i`` true. Until 2026-09-28 the parser gave such a step a
+forward slot and no reverse slot, so the integrator ran it forward-only. These
+tests pin what the kind means now, and they pin it the only way that is
+evidence rather than self-consistency: the child mechanism must be the
+LARGE-RATE LIMIT of its parent, integrated by the untouched mass-action path.
+
+Measured 2026-09-28 on the reversible-full CO-oxidation example at the step
+tests' saturated constants and the switching feed, dt = 0.05: with S1 or S5
+equilibrated the parent at k_-i = 10^m, k_i = K 10^m approaches the child as
+1/k^2 (max |dtheta| 6e-4, 6e-6, 6e-8 at m = 4, 6, 8 for S1; 1.5e-5, 1.5e-7,
+1.5e-9 for S5), the child's certificate is 4e-14 / 4e-13, and AD agrees with
+central differences on every column including K to 6e-5. With S3 equilibrated
+(`O2* + * <=> 2 O*`, a quadratic constraint) the child reproduces the parent at
+m = 8 to 5e-4 -- and inherits the parent's own defects at those constants: a
+backward-Euler root with theta_O = -5e-3 on the first step from the clean
+surface, and a kink in k2 that central differences see at h >= 3e-3 decades.
+Both numbers are identical on the parent, so they are properties of the
+mechanism under this solver at dt = 0.05, not of the DAE; at milder constants
+neither appears and the two paths agree to 3e-7.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+jnp = pytest.importorskip("jax.numpy")
+
+from tcat_kinetics import integrate as it
+from tcat_kinetics import mechanism as mech_mod
+
+SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
+
+pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
+
+#: The step tests' saturated regime, extended to the two reverse constants the
+#: irreversible example lacks (k_4, k_5 modest, so S4/S5 stay mostly forward).
+LOG10_K = {"k1": 6.6, "k_1": 2.3, "k2": 4.0, "k_2": 0.9, "k3": 3.9, "k_3": 5.4,
+           "k4": 3.6, "k_4": 2.4, "k5": 3.0, "k_5": 1.0}
+DT = 0.05
+
+
+def _switching_gas(n=2001):
+    co = 0.01 + 0.004 * np.sign(np.sin(np.arange(n) * 0.05))
+    return jnp.asarray(np.column_stack([co, np.full(n, 0.19), np.full(n, 0.001)]))
+
+
+def _parent_document():
+    return json.loads(PARENT.read_text("utf-8"))
+
+
+def _equilibrated(document, *positions):
+    doc = copy.deepcopy(document)
+    for pos in positions:
+        doc["mechanism"]["steps"][pos]["constraint"] = {"kind": "equilibrated"}
+    return doc
+
+
+def _child(pos):
+    """The parent with step `pos` equilibrated, plus its constants at the limit."""
+    parent = mech_mod.from_document(_parent_document())
+    child = mech_mod.from_document(_equilibrated(_parent_document(), pos))
+    i = pos + 1
+    K = LOG10_K[f"k{i}"] - LOG10_K[f"k_{i}"]
+    log10 = {n: LOG10_K[n] for n in child.constant_names if n in LOG10_K}
+    log10[f"K{i}"] = K
+    return parent, child, jnp.asarray([log10[n] for n in child.constant_names]), K
+
+
+def _parent_at_limit(parent, pos, K, m):
+    i = pos + 1
+    log10 = dict(LOG10_K)
+    log10[f"k_{i}"] = float(m)
+    log10[f"k{i}"] = float(m) + K
+    return jnp.asarray([log10[n] for n in parent.constant_names])
+
+
+def _synthetic(steps, adsorbates=("A*", "B*", "C*"), gas=("A", "B")):
+    return {
+        "schema_version": "0.5.0", "spec_id": "synthetic", "family": "microkinetic",
+        "name": "synthetic",
+        "mechanism": {
+            "sites": [{"name": "*"}],
+            "gas": [{"name": g} for g in gas],
+            "adsorbates": [{"name": a, "site": "*"} for a in adsorbates],
+            "steps": [{"equation": eq, "reversible": True,
+                       "constraint": {"kind": "equilibrated"} if eq_ else None}
+                      for eq, eq_ in steps],
+        },
+    }
+
+
+# ---------------------------------------------------------------- the parser
+
+def test_an_equilibrated_step_gets_one_free_constant_named_K_in_step_order():
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 2))
+    assert child.constant_names == ("k1", "k_1", "k2", "k_2", "K3", "k4", "k_4", "k5", "k_5")
+    assert child.equilibrated_steps == (2,)
+    step = child.steps[2]
+    assert step["forward_index"] is None and step["reverse_index"] is None
+    assert step["equilibrium_index"] == 4
+    assert child.n_constants == 9 and child.n_slots == 9
+
+
+def test_a_mechanism_without_equilibrated_steps_parses_exactly_as_before():
+    parent = mech_mod.from_document(_parent_document())
+    assert parent.equilibrated_steps == ()
+    assert all(s["equilibrium_index"] is None for s in parent.steps)
+    assert parent.constant_names == tuple(LOG10_K)
+
+
+def test_an_equilibrated_step_that_is_not_reversible_is_refused():
+    doc = _equilibrated(_parent_document(), 3)
+    doc["mechanism"]["steps"][3]["reversible"] = False
+    with pytest.raises(ValueError, match="equilibrated but not reversible"):
+        mech_mod.from_document(doc)
+
+
+# --------------------------------------------------------------- the refusals
+
+def test_compile_rhs_refuses_an_equilibrated_mechanism_by_step_name():
+    """The one refusal that covers the bed, the error-controlled solver and the
+    gas twin, because each of them starts from `compile_rhs`."""
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 0))
+    with pytest.raises(ValueError, match="S1 CO adsorption") as err:
+        it.compile_rhs(child)
+    assert "compile_rhs" in str(err.value)
+
+
+def test_equilibrating_a_dependent_cycle_of_steps_is_refused_naming_the_steps():
+    doc = _synthetic([("A + * -> A*", False), ("A* -> B*", True),
+                      ("B* -> C*", True), ("A* -> C*", True), ("C* -> B + *", False)])
+    mech = mech_mod.from_document(doc)
+    with pytest.raises(ValueError, match="stoichiometrically dependent"):
+        it.compile_dae_rhs(mech)
+
+
+def test_a_constraint_that_is_flat_on_the_clean_surface_is_refused():
+    """`2 A* <=> 2 B*` has zero gradient at theta = 0, so Newton cannot start
+    from the surface every fit starts from; the compile-time check says so."""
+    doc = _synthetic([("A + * -> A*", False), ("2 A* -> 2 B*", True), ("B* -> B + *", False)],
+                     adsorbates=("A*", "B*"))
+    mech = mech_mod.from_document(doc)
+    with pytest.raises(ValueError, match="singular on the clean surface"):
+        it.compile_dae_rhs(mech)
+
+
+@pytest.mark.parametrize("equation", ["A + * -> A*", "A* -> B*", "A* + * -> 2 B*", "2 A* -> B* + *"])
+def test_the_augmented_jacobian_is_nonsingular_at_the_clean_surface_for_every_step_shape(equation):
+    ads = ("A*", "B*")
+    doc = _synthetic([("A + * -> A*", False), (equation, True), ("B* -> B + *", False)]
+                     if equation != "A + * -> A*" else
+                     [("A + * -> A*", True), ("A* -> B*", False), ("B* -> B + *", False)],
+                     adsorbates=ads)
+    mech = mech_mod.from_document(doc)
+    _rhs, _rates, S, _constraint = it.compile_dae_rhs(mech)
+    assert S.shape == (2, 1)
+
+
+def test_verify_against_discopt_refuses_an_equilibrated_mechanism_with_discopts_reason():
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 4))
+    with pytest.raises(ValueError, match="discopt cannot integrate quasi-equilibrated"):
+        it.verify_against_discopt(child, np.ones(child.n_constants), 460.0)
+
+
+def test_closure_map_refuses_a_spec_that_also_carries_an_equilibrated_step():
+    from tcat_kinetics import thermo
+
+    closure = SPECS / "model-spec-co-ox-reversible.json"
+    if not closure.exists():
+        pytest.skip("closure example not generated")
+    doc = _equilibrated(json.loads(closure.read_text("utf-8")), 0)
+    mech = mech_mod.from_document(doc)
+    with pytest.raises(ValueError, match="closure_map"):
+        thermo.closure_map(mech, 460.0)
+
+
+def test_the_joint_thermo_model_refuses_an_equilibrated_step_by_name():
+    from tcat_kinetics import thermo_model
+
+    thermo = SPECS / "model-spec-co-ox-thermo.json"
+    if not thermo.exists():
+        pytest.skip("thermo example not generated")
+    doc = _equilibrated(json.loads(thermo.read_text("utf-8")), 1)
+    mech = mech_mod.from_document(doc)
+    with pytest.raises(ValueError, match="S2 O2 adsorption"):
+        thermo_model.build_from_spec(mech, [])
+
+
+def test_the_gas_affine_decomposition_refuses_an_equilibrated_step():
+    from tcat_kinetics import axial
+
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 0))
+    with pytest.raises(ValueError, match="gas_affine_terms"):
+        axial.gas_affine_terms(child)
+
+
+# ------------------------------------------------------------ the DAE path
+
+def test_to_discopt_spec_renders_an_equilibrated_step_with_its_Keq_and_validates():
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 2))
+    k = np.ones(child.n_constants)
+    k[child.steps[2]["equilibrium_index"]] = 0.25
+    spec = mech_mod.to_discopt_spec(child, k, 460.0)
+    rxn = spec["reactions"][2]
+    assert rxn["equilibrated"] is True and rxn["Keq"] == 0.25 and "kf" not in rxn
+    assert "<=>" in rxn["equation"]
+    assert mech_mod.validate_with_discopt(child, k, 460.0)["ok"]
+
+
+@pytest.mark.parametrize("pos", [0, 4])
+def test_the_first_step_from_a_clean_surface_lands_on_the_equilibrium_manifold_with_a_converged_certificate(pos):
+    _parent, child, log10, _K = _child(pos)
+    integrate, _production = it.compile_integrator(child)
+    traj, worst = integrate(10.0 ** log10, _switching_gas(), DT, jnp.zeros(4))
+    assert float(worst) < 1e-9, float(worst)
+    _rhs, _rates, _S, constraint = it.compile_dae_rhs(child)
+    y = _switching_gas()
+    g = jax.vmap(lambda th, y1: constraint(th, y1, 10.0 ** log10))(traj[1:], y[1:])
+    assert float(jnp.max(jnp.abs(g))) < 1e-12
+
+
+@pytest.mark.parametrize("pos,tolerances", [(0, (1e-3, 1e-5, 1e-7)), (4, (1e-4, 1e-6, 1e-8))])
+def test_the_equilibrated_child_is_the_large_rate_limit_of_its_parent(pos, tolerances):
+    """The cross-check that replaces discopt for this path: the mass-action
+    parent at k_-i = 10^m, k_i = K 10^m -- integrated by the untouched plain
+    path -- converges to the child as m grows, second order in 1/k."""
+    parent, child, log10, K = _child(pos)
+    y = _switching_gas()
+    theta0 = jnp.zeros(4)
+    integrate_p, _ = it.compile_integrator(parent)
+    integrate_c, _ = it.compile_integrator(child)
+    traj_c, worst_c = integrate_c(10.0 ** log10, y, DT, theta0)
+    assert float(worst_c) < 1e-9
+    gaps = []
+    for m, tol in zip((4, 6, 8), tolerances):
+        traj_p, worst_p = integrate_p(10.0 ** _parent_at_limit(parent, pos, K, m), y, DT, theta0)
+        assert float(worst_p) < 1e-6, (m, float(worst_p))
+        gap = float(jnp.max(jnp.abs(traj_p - traj_c)))
+        assert gap < tol, (m, gap)
+        gaps.append(gap)
+    assert gaps[0] > gaps[1] > gaps[2], gaps
+
+
+def test_production_of_a_gas_released_by_an_equilibrated_step_is_the_multiplier():
+    """With S5 (`CO2* <=> CO2 + *`) equilibrated there is no rate law for CO2
+    release; the extent carried out of the scan is the rate, and it matches the
+    parent's CO2 production at the limit."""
+    pos = 4
+    parent, child, log10, K = _child(pos)
+    y = _switching_gas()
+    theta0 = jnp.zeros(4)
+    _, production_c = it.compile_integrator(child)
+    _, production_p = it.compile_integrator(parent)
+    co2_c = production_c(10.0 ** log10, y, DT, theta0, "CO2")
+    co2_p = production_p(10.0 ** _parent_at_limit(parent, pos, K, 8), y, DT, theta0, "CO2")
+    assert float(co2_c[0]) == 0.0                       # no step taken yet: the convention
+    assert float(jnp.max(jnp.abs(co2_c[1:] - co2_p[1:]))) < 1e-6 * float(jnp.max(jnp.abs(co2_p)))
+    assert float(jnp.max(jnp.abs(co2_c))) > 1.0        # and it is not trivially zero
+
+
+@pytest.mark.parametrize("pos", [0, 4])
+def test_ad_matches_fd_on_every_column_including_K_on_the_dae_path(pos):
+    """Per-column, no normalisation by the largest column -- the same standard
+    `test_integrate_step` holds the plain path to."""
+    _parent, child, log10, _K = _child(pos)
+    y = _switching_gas()
+    theta0 = jnp.zeros(4)
+    _, production = it.compile_integrator(child)
+
+    def predict(l10):
+        return production(10.0 ** l10, y, DT, theta0, "CO2")
+
+    analytic = np.asarray(jax.jacfwd(predict)(log10))
+    h = 3e-3
+    for j, name in enumerate(child.constant_names):
+        e = np.zeros(len(log10)); e[j] = 1.0
+        column = (np.asarray(predict(log10 + h * e)) - np.asarray(predict(log10 - h * e))) / (2 * h)
+        assert np.linalg.norm(analytic[:, j] - column) < 1e-3 * np.linalg.norm(column) + 1e-10, name
+
+
+def test_two_equilibrated_steps_integrate_and_match_the_parent_at_the_joint_limit():
+    parent = mech_mod.from_document(_parent_document())
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 0, 4))
+    assert child.constant_names == ("K1", "k2", "k_2", "k3", "k_3", "k4", "k_4", "K5")
+    K1 = LOG10_K["k1"] - LOG10_K["k_1"]
+    K5 = LOG10_K["k5"] - LOG10_K["k_5"]
+    log10_c = {n: LOG10_K[n] for n in child.constant_names if n in LOG10_K}
+    log10_c.update(K1=K1, K5=K5)
+    log10_p = dict(LOG10_K)
+    log10_p.update(k_1=8.0, k1=8.0 + K1, k_5=8.0, k5=8.0 + K5)
+    y = _switching_gas()
+    theta0 = jnp.zeros(4)
+    integrate_p, _ = it.compile_integrator(parent)
+    integrate_c, _ = it.compile_integrator(child)
+    traj_c, worst_c = integrate_c(10.0 ** jnp.asarray([log10_c[n] for n in child.constant_names]),
+                                  y, DT, theta0)
+    traj_p, worst_p = integrate_p(10.0 ** jnp.asarray([log10_p[n] for n in parent.constant_names]),
+                                  y, DT, theta0)
+    assert float(worst_c) < 1e-9 and float(worst_p) < 1e-6
+    assert float(jnp.max(jnp.abs(traj_p - traj_c))) < 1e-6
