@@ -878,10 +878,22 @@ def _compile_dae_integrator(mech, solver):
 
 # ------------------------------------------------ quasi-steady species
 
-#: Upper clip of ln w in the globalisation phase: a scaled coverage of e^80 is
-#: far beyond any constant the box admits; the clip only stops a projected
-#: iterate from overflowing exp.
-LOG_SCALED_CEIL = 80.0
+#: The clip of ln w in the globalisation phase. A scaled coverage is measured
+#: in the units of its reference term, so its magnitude is set by that
+#: constant, not by the physics: with a derived reverse of 1e-13 as the unit
+#: (CO2* on a joint fit, 2026-09-29) w sits near e^-40, and the vacancy's floor
+#: of -34.5 clipped the solve off its root on the first step (certificate
+#: 1e-2). The range only stops a projected iterate from overflowing exp.
+LOG_SCALED_FLOOR = -230.0
+LOG_SCALED_CEIL = 230.0
+
+#: The largest move of any log unknown (ln w, ln theta_v) in one GLOBALISING
+#: Newton iteration. Where w is small its rows are flat in ln w, and an
+#: unlimited step sent ln w from 0 to 208 on the first step of a joint CO2*
+#: child (2026-09-29), after which every rate was 1e89. Three e-folds per
+#: iteration is a trust region in log coordinates; the unprojected polish phase
+#: is untouched, so it changes where a solve goes, never what it converges to.
+LOG_STEP_LIMIT = 3.0
 
 #: Newton iterations on the algebraic rows alone (coverages held at the
 #: predictor) that seed ln w before the full solve. In w, not ln w: for a row
@@ -1040,7 +1052,7 @@ def _make_quasi_steady_step(parts, n_q, budget=None):
             return jnp.where(jnp.isfinite(nxt), nxt, w), None
 
         w_guess, _ = jax.lax.scan(seed, w_prev, None, length=N_QSS_GUESS)
-        z_guess = jnp.log(jnp.maximum(w_guess, jnp.exp(LOG_VACANCY_FLOOR)))
+        z_guess = jnp.log(jnp.maximum(w_guess, jnp.exp(LOG_SCALED_FLOOR)))
         parts_guess = [pred, z_guess]
         if carry_vac:
             parts_guess.append(jnp.log(v_guess)[None])
@@ -1063,14 +1075,18 @@ def _make_quasi_steady_step(parts, n_q, budget=None):
             return jnp.concatenate(out)
 
         def project(x):
-            return jnp.concatenate([_project(x[:n_s]),
-                                    jnp.clip(x[n_s:], LOG_VACANCY_FLOOR, LOG_SCALED_CEIL)])
+            parts = [_project(x[:n_s]), jnp.clip(x[n_s:n_s + n_q], LOG_SCALED_FLOOR, LOG_SCALED_CEIL)]
+            if carry_vac:
+                parts.append(jnp.clip(x[n_s + n_q:], LOG_VACANCY_FLOOR, 0.0))
+            return jnp.concatenate(parts)
 
         def solve(f, x0):
             jac = jax.jacfwd(f)
 
             def projected(x, _):
-                return project(x - jnp.linalg.solve(jac(x), f(x))), None
+                step = jnp.linalg.solve(jac(x), f(x))
+                step = step.at[n_s:].set(jnp.clip(step[n_s:], -LOG_STEP_LIMIT, LOG_STEP_LIMIT))
+                return project(x - step), None
 
             def polish(x, _):
                 step = jnp.linalg.solve(jac(x), f(x))
@@ -1124,7 +1140,10 @@ def _compile_quasi_steady_integrator(mech, solver):
             z0 = z0.at[n_q].set(jnp.log(jnp.maximum(1.0 - jnp.sum(th0), jnp.exp(LOG_VACANCY_FLOOR))))
         (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, z0, 0.0), y[1:])
         traj_s = jnp.vstack([th0[None, :], traj_s])
-        row0 = jnp.full((1, n_z), LOG_VACANCY_FLOOR)
+        # w is ZERO on a clean surface (exp(-inf)): every rate through a
+        # vanished species vanishes there, as in the parent. A finite floor
+        # here times a scaled constant of 1e17 read as a spurious rate.
+        row0 = jnp.full((1, n_z), -jnp.inf)
         if n_z > n_q:
             row0 = row0.at[0, n_q].set(z0[n_q])
         zs = jnp.vstack([row0, zs])

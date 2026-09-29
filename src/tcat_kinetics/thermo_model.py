@@ -43,6 +43,8 @@ September meeting agenda, deliberately cheap because mechanisms are data.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import zlib
 from dataclasses import dataclass, field
 
@@ -212,6 +214,21 @@ class JointThermoModel:
     #: the designed prefactor would not be the fitted one.
     anchor_pressure_Pa: float = None
     anchor_site_area_m2: float = None
+    #: For a mechanism with quasi-steady species (`mechanism.quasi_steady`):
+    #: the PARENT-STRUCTURE mechanism (same steps, every elementary constant a
+    #: slot) that the thermochemistry is written on, the matrix taking its
+    #: log10 slot vector to the child's (each child constant is k / k_ref^p),
+    #: and the GAUGE -- the parameter pair per vanished species that the limit
+    #: made unmeasurable, held at the values the spec records. `mech` is the
+    #: child: it is what the integrator compiles. See `_build_quasi_steady`.
+    structure: object = None
+    qss_transform: np.ndarray = None
+    held: dict = field(default_factory=dict)
+
+    @property
+    def n_free(self):
+        """Parameters the fit moves: all of them but the gauge."""
+        return self.n_params - len(self.held)
 
     @property
     def n_steps(self):
@@ -275,6 +292,7 @@ class JointThermoModel:
         import jax.numpy as jnp
 
         ia, ie, ih, is_, _ = self.slices()
+        smech = self.structure if self.structure is not None else self.mech
         rt_ln10 = self.mech.gas_constant * temperature_K * LN10
         if self.parameterisation == "tst-detailed-balance":
             if prefactor_log10 is None:
@@ -296,11 +314,11 @@ class JointThermoModel:
                    @ (theta[ih] * 1000.0 - temperature_K * theta[is_])
                    + jnp.asarray(gas_term))
         log10_K = -dg_step / rt_ln10 - jnp.asarray(self.delta_nu) * LOG10_PR
-        out = jnp.zeros(self.mech.n_slots)
-        kinetic = jnp.asarray(self.kinetic_positions or tuple(range(len(self.mech.steps))))
+        out = jnp.zeros(smech.n_slots)
+        kinetic = jnp.asarray(self.kinetic_positions or tuple(range(len(smech.steps))))
         out = out.at[jnp.asarray(self.fwd_slot)].set(log10_kf)
-        has_reverse = jnp.asarray([self.mech.steps[i]["reverse_index"] is not None
-                                   for i in (self.kinetic_positions or range(len(self.mech.steps)))])
+        has_reverse = jnp.asarray([smech.steps[i]["reverse_index"] is not None
+                                   for i in (self.kinetic_positions or range(len(smech.steps)))])
         # a lumped (irreversible-by-construction) step has no reverse slot; its
         # rev_slot aliases its forward slot and the write is masked to a no-op
         out = out.at[jnp.asarray(self.rev_slot)].set(
@@ -312,6 +330,10 @@ class JointThermoModel:
             iqh, iqs = self.q_slices()
             log10_q = theta[iqs] / (self.mech.gas_constant * LN10) - theta[iqh] * 1000.0 / rt_ln10
             out = out.at[jnp.asarray(self.q_slot)].set(log10_q)
+        if self.qss_transform is not None:
+            # the child's constants: k / k_ref^p per scaled term, the
+            # reference terms dropped -- linear in log10, exact
+            out = jnp.asarray(self.qss_transform) @ out
         return out
 
 
@@ -371,20 +393,7 @@ def build_from_spec(mech, runs) -> JointThermoModel:
         bounds = declared.get(name)
         if bounds:
             lower[j], upper[j] = float(bounds[0]), float(bounds[1])
-    return JointThermoModel(
-        mech=model.mech, runs=model.runs, gas_parents=model.gas_parents,
-        names=model.names, lower=lower, upper=upper,
-        ads_stoich=model.ads_stoich, gas_terms=model.gas_terms,
-        delta_nu=model.delta_nu, fwd_slot=model.fwd_slot,
-        rev_slot=model.rev_slot,
-        kinetic_positions=model.kinetic_positions, eq_positions=model.eq_positions,
-        eq_slot=model.eq_slot, q_slot=model.q_slot, q_names=model.q_names,
-        parameterisation=model.parameterisation,
-        prefactor_log10=model.prefactor_log10,
-        anchor_species=model.anchor_species,
-        anchor_pressure_Pa=model.anchor_pressure_Pa,
-        anchor_site_area_m2=model.anchor_site_area_m2,
-    )
+    return dataclasses.replace(model, lower=lower, upper=upper)
 
 
 def build(mech, runs, gas_parents, *,
@@ -398,9 +407,9 @@ def build(mech, runs, gas_parents, *,
     built on the fully-reversible specification rather than the irreversible
     one.
     """
-    from .mechanism import require_no_quasi_steady
-
-    require_no_quasi_steady(mech, "the joint thermodynamic model")
+    if mech.quasi_steady:
+        return _build_quasi_steady(mech, runs, gas_parents, parameterisation=parameterisation,
+                                   pressure_Pa=pressure_Pa, site_area_m2=site_area_m2)
     _validate_parents(mech, gas_parents)
     # Equilibrated steps live here naturally: log10 K_e(T) is what
     # `log10_constants` computes from the fitted (dH_ads, dS_ads), so the step
@@ -547,6 +556,91 @@ def build(mech, runs, gas_parents, *,
         anchor_pressure_Pa=float(pressure_Pa),
         anchor_site_area_m2=float(site_area_m2),
     )
+
+
+def _build_quasi_steady(mech, runs, gas_parents, **kwargs) -> JointThermoModel:
+    """The joint model of a mechanism with quasi-steady species.
+
+    THE THERMODYNAMICS OF THE LIMIT. `vanish(X)` is the limit G_X -> +inf with
+    every transition state and every other species held fixed. A rate term
+    carrying theta_X^p has a barrier measured from X, so its constant grows as
+    exp(p dG_X / RT) while theta_X shrinks as exp(-dG_X / RT); the scaled
+    coverage w_X stays finite, and each child constant k / k_ref^p is a
+    difference of transition-state and species energies in which G_X cancels.
+    For the vacancy the same statement holds with the bare site's free
+    energy: the saturated surface is the bare site infinitely unstable against
+    every adsorbate, which is why every adsorption enthalpy (measured from the
+    site) moves along the limit while their DIFFERENCES do not.
+
+    So the child's thermochemistry is the parent's, written on the parent's
+    step structure, with ONE pair per vanished species unmeasurable: that
+    species' own (dH_X, dS_X), or for the vacancy the reference term's
+    (prefactor, barrier) pair. The pair is the GAUGE; the spec records its
+    held values (`quasi_steady[].gauge`) and every quantity that does not move
+    along the limit is gauge-independent -- `tcat_reduce.readout` reports which
+    is which, and bounds the rest from the data.
+    """
+    structure_doc = copy.deepcopy(mech.document)
+    raw_entries = structure_doc["mechanism"].pop("quasi_steady")
+    from . import mechanism as _mech
+
+    structure = _mech.from_document(structure_doc)
+    inner = build(structure, runs, gas_parents, **kwargs)
+    held = {}
+    for entry in raw_entries:
+        gauge = entry.get("gauge")
+        if not gauge:
+            raise ValueError(
+                f"{mech.spec_id}: quasi-steady species {entry['species']!r} carries no `gauge`; "
+                "the joint model needs the held values of the pair the limit made unmeasurable")
+        unknown = sorted(set(gauge) - set(inner.names))
+        if unknown:
+            raise ValueError(f"{mech.spec_id}: gauge names {unknown} are not parameters of the "
+                             f"joint model ({list(inner.names)})")
+        held.update({k: float(v) for k, v in gauge.items()})
+
+    def slot_of(m, step, direction):
+        return step["forward_index"] if direction == "forward" else step["reverse_index"]
+
+    n_child = mech.n_slots
+    transform = np.zeros((n_child, structure.n_slots))
+    ref_slots = []
+    for q in mech.quasi_steady:
+        number, direction = q["reference"]
+        ref_slots.append((q["index"], slot_of(structure, structure.steps[number - 1], direction)))
+    for child_step, struct_step in zip(mech.steps, structure.steps):
+        for direction in ("forward", "reverse"):
+            j = slot_of(mech, child_step, direction)
+            if j is None:
+                continue
+            transform[j, slot_of(structure, struct_step, direction)] += 1.0
+            for index, ref in ref_slots:
+                transform[j, ref] -= _mech.species_power(struct_step, direction, index)
+    return dataclasses.replace(inner, mech=mech, structure=structure,
+                               qss_transform=transform, held=held)
+
+
+def gauge_names(model_names, document: dict, species: str) -> tuple[str, str]:
+    """The pair a joint `vanish(species)` makes unmeasurable, in model names.
+
+    An adsorbate: its own (dH, dS). The vacancy has none -- the adsorbate
+    enthalpies are measured FROM it -- so the gauge is the reference term's
+    forward (prefactor, barrier) pair, which the limit direction moves with a
+    unit coefficient. Either pair fixes the gauge completely."""
+    if species != "*":
+        return f"dH_{species}", f"dS_{species}"
+    from . import mechanism as _mech
+
+    doc = copy.deepcopy(document)
+    doc["mechanism"].pop("quasi_steady", None)
+    mech = _mech.from_document(doc)
+    for step in mech.steps:
+        if step["forward_index"] is not None and step["rate_sites"] == 1:
+            name = mech.constant_names[step["forward_index"]]
+            for pre, bar in (("log10A", "Ea"), ("dSact", "dHact")):
+                if f"{pre}_{name}" in model_names:
+                    return f"{pre}_{name}", f"{bar}_{name}"
+    raise ValueError("no single-site forward term carries a free (prefactor, barrier) pair")
 
 
 def at_observed(run, rate):
