@@ -627,14 +627,37 @@ def _project(theta):
     return jnp.where(total > 1.0, theta / total, theta)
 
 
+#: The vacancy the DAE predictor keeps: the projected guess is scaled onto
+#: ``sum theta <= 1 - margin`` rather than onto the simplex edge. Measured
+#: 2026-09-29 on the reversible-full spec with S2 and S3 equilibrated from a
+#: clean surface at k1 = 10^6.6: the explicit predictor puts 2800 monolayers
+#: of CO* on the surface, `_project` rescales that onto theta_v = 0 EXACTLY,
+#: and on that edge the S3 row (K3 theta_O2* theta_v - theta_O^2) has no
+#: derivative in any unknown -- every factor of both sides is zero -- so the
+#: first Newton Jacobian is singular and the trajectory is NaN from step 1 at
+#: every K3 tried (1e-12.6 to 1e2). One part in a thousand of vacancy at the
+#: guess is enough for Newton; the polish phase is unprojected and the root it
+#: converges to is the same, so this changes where a solve STARTS and never
+#: what it means. Mass-action steps keep `_project`, bit for bit.
+DAE_VACANCY_MARGIN = 1e-3
+
+
+def _project_dae(theta):
+    """`_project` with a positive vacancy: the DAE predictor's globalisation."""
+    theta = jnp.clip(theta, 0.0, 1.0)
+    total = jnp.sum(theta)
+    cap = 1.0 - DAE_VACANCY_MARGIN
+    return jnp.where(total > cap, theta * (cap / total), theta)
+
+
 def _project_augmented(x, n_ads):
-    """`_project` on the coverage rows; the extents clipped to one monolayer.
+    """`_project_dae` on the coverage rows; the extents clipped to one monolayer.
 
     An extent is ``dt * rate`` of an equilibrated step -- how much of a site's
     worth moved through it in one step -- so no honest value exceeds one in
     magnitude. Globalisation only, exactly as `_project`.
     """
-    theta = _project(x[:n_ads])
+    theta = _project_dae(x[:n_ads])
     xi = jnp.clip(x[n_ads:], -1.0, 1.0)
     return jnp.concatenate([theta, xi])
 
@@ -661,7 +684,7 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None):
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
 
     def _step(theta, xi, y1, k, dt):
-        theta_guess = _project(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
+        theta_guess = _project_dae(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
         guess = jnp.concatenate([theta_guess, xi])
 
         def residual(x):

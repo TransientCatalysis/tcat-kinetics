@@ -423,3 +423,36 @@ def test_two_equilibrated_steps_integrate_and_match_the_parent_at_the_joint_limi
                                   y, DT, theta0)
     assert float(worst_c) < 1e-9 and float(worst_p) < 1e-6
     assert float(jnp.max(jnp.abs(traj_p - traj_c))) < 1e-6
+
+
+def test_two_equilibrated_steps_sharing_an_intermediate_integrate_from_a_saturating_clean_start():
+    """S2 and S3 equilibrated (O2 adsorption and its dissociation, sharing O2*)
+    at the reduction notebook's constants: k1 = 10^6.6 puts 2800 monolayers of
+    CO* on the clean surface in the explicit predictor, `_project` used to
+    rescale that onto theta_* = 0 EXACTLY, and on that edge the S3 row
+    (K3 theta_O2* theta_* - theta_O^2) has no derivative in any unknown -- the
+    first Newton Jacobian was singular and the trajectory NaN from step 1 at
+    every K3 (2026-09-29). The DAE predictor keeps a vacancy now."""
+    child = mech_mod.from_document(_equilibrated(_parent_document(), 1, 2))
+    assert child.constant_names == ("k1", "k_1", "K2", "K3", "k4", "k_4", "k5", "k_5")
+    integrate, _production = it.compile_integrator(child)
+    y = _switching_gas(401)
+    for K3 in (-12.6, -6.0, -1.5):
+        log10 = {"k1": 6.6, "k_1": 2.3, "K2": 2.8, "K3": K3, "k4": 3.6, "k_4": 2.4, "k5": 3.0, "k_5": 1.0}
+        k = 10.0 ** jnp.asarray([log10[n] for n in child.constant_names])
+        traj, worst = integrate(k, y, DT, jnp.zeros(4))
+        assert bool(jnp.isfinite(traj).all()), K3
+        assert float(worst) < 1e-9, (K3, float(worst))
+        assert float(traj.sum(axis=1).max()) < 1.0 + 1e-6
+
+
+def test_the_dae_predictor_keeps_a_vacancy_and_the_mass_action_projection_is_untouched():
+    """The margin is the DAE path's alone: `_project` (the mass-action step's
+    globalisation, and the goldens' bit-for-bit contract) still lands on the
+    simplex edge."""
+    saturated = jnp.asarray([2.0, 1.0, 0.5, 0.5])
+    assert float(jnp.sum(it._project(saturated))) == pytest.approx(1.0)
+    dae = it._project_dae(saturated)
+    assert float(jnp.sum(dae)) == pytest.approx(1.0 - it.DAE_VACANCY_MARGIN)
+    inside = jnp.asarray([0.1, 0.2, 0.0, 0.05])
+    assert bool(jnp.array_equal(it._project_dae(inside), inside))
