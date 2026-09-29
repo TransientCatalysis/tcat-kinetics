@@ -925,7 +925,7 @@ def compile_quasi_steady_rhs(mech):
             if float(e) != int(e):
                 raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
 
-    def term(step, direction, theta_s, w, y, k):
+    def term(step, direction, theta_s, w, y, k, theta_v=None):
         if direction == "forward":
             value = 1.0 if step["forward_unit"] else k[step["forward_index"]]
             species, sites, gas = step["reactants"], step["rate_sites"], step["gas_reactant"]
@@ -941,22 +941,23 @@ def compile_quasi_steady_rhs(mech):
             if q_vac is not None:
                 value = value * w[q_vac] ** sites
             else:
-                value = value * (1.0 - jnp.sum(theta_s)) ** sites
+                vac = (1.0 - jnp.sum(theta_s)) if theta_v is None else theta_v
+                value = value * vac ** sites
         if gas is not None:
             value = value * y[gas_index[gas]]
         return value
 
-    def rates(theta_s, w, y, k):
+    def rates(theta_s, w, y, k, theta_v=None):
         out = []
         for step in mech.steps:
-            net = term(step, "forward", theta_s, w, y, k)
+            net = term(step, "forward", theta_s, w, y, k, theta_v)
             if step["reversible"]:
-                net = net - term(step, "reverse", theta_s, w, y, k)
+                net = net - term(step, "reverse", theta_s, w, y, k, theta_v)
             out.append(net)
         return jnp.stack(out)
 
-    def dtheta_full(theta_s, w, y, k):
-        r = rates(theta_s, w, y, k)
+    def dtheta_full(theta_s, w, y, k, theta_v=None):
+        r = rates(theta_s, w, y, k, theta_v)
         d = jnp.zeros(n_ads)
         for j, step in enumerate(mech.steps):
             for idx, stoich in step["reactants"].items():
@@ -982,70 +983,87 @@ def _make_quasi_steady_step(parts, n_q, budget=None):
     loses the vacancy. So the child is the limit of the parent's DISCRETE
     step, not only of its ODE -- which is what the limit tests measure.
 
+    Where the vacancy is NOT quasi-steady it is carried too, as one more
+    unknown z_v = ln theta_v with the site balance exp(z_v) + sum theta_s = 1
+    as a row (`_make_rational_step`'s trick). Measured 2026-09-29: vanishing O*
+    on the merged 186 C fit at its refit point (k1 at the 8.5 cap, a free
+    vacancy of ~1e-6) with the vacancy as a remainder gave a certificate of
+    6.5e62 -- every O* producer carries theta_v, and a remainder of order 1e-6
+    is where Newton on the coverages cannot resolve it. In log it is ordinary.
+
     A clean surface is not on the manifold when the vacancy is quasi-steady
     (the sum is zero, not one); backward Euler's first step fills it, the
     discrete image of the instantaneous initial layer, and the certificate says
     whether that solve converged.
+
+    The returned z carries ln theta_v last when it is an unknown; the caller
+    sizes its carry with `quasi_steady_carry`.
     """
     rates, dtheta_full, states, q_rows, q_vac = parts
     n_s = len(states)
+    carry_vac = q_vac is None
     q_species = sorted(q_rows, key=lambda a: q_rows[a])
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+    idx = jnp.asarray(states)
 
-    def algebraic(theta_s, theta_prev, w, y1, k, dt):
-        d = dtheta_full(theta_s, w, y1, k)
+    def algebraic(theta_s, theta_prev, w, theta_v, y1, k, dt):
+        d = dtheta_full(theta_s, w, y1, k, theta_v)
         out = [None] * n_q
         for a in q_species:
             out[q_rows[a]] = dt * d[a]
         if q_vac is not None:
             # with the coverages held, the SUM of the balance rows under the
             # site balance: 1 - sum(theta_prev) - dt sum(f_s) = 0
-            out[q_vac] = 1.0 - jnp.sum(theta_prev) - dt * jnp.sum(d[jnp.asarray(states)])
+            out[q_vac] = 1.0 - jnp.sum(theta_prev) - dt * jnp.sum(d[idx])
         return jnp.stack(out)
 
     def _step(theta_s, z, y1, k, dt):
-        w_prev = jnp.exp(z)
-        pred = theta_s + dt * dtheta_full(theta_s, w_prev, y1, k)[jnp.asarray(states)]
+        w_prev = jnp.exp(z[:n_q])
+        v_prev = jnp.exp(z[n_q]) if carry_vac else None
+        pred = theta_s + dt * dtheta_full(theta_s, w_prev, y1, k, v_prev)[idx]
         if q_vac is not None:
             pred = jnp.clip(pred, 0.0, 1.0)
             total = jnp.sum(pred)
             pred = jnp.where(total > 0.0, pred / jnp.where(total > 0.0, total, 1.0),
                              jnp.full(n_s, 1.0 / n_s))
+            v_guess = None
         else:
-            # The vacancy is a remainder here and every O*-type row's producer
-            # carries it: projected onto the simplex EDGE (the explicit
-            # predictor at k1 = 10^6.7 overfills the surface from clean) the
-            # producer is zero, w collapses to the floor and Newton leaves from
-            # there (certificate 1e59, measured 2026-09-29). The DAE's margin.
+            # the DAE's margin at the guess only; the solve carries ln theta_v
             pred = _project_dae(pred)
+            v_guess = jnp.maximum(1.0 - jnp.sum(pred), jnp.exp(LOG_VACANCY_FLOOR))
 
         def seed(w, _):
-            g = algebraic(pred, theta_s, w, y1, k, dt)
-            jac = jax.jacfwd(lambda v: algebraic(pred, theta_s, v, y1, k, dt))(w)
+            g = algebraic(pred, theta_s, w, v_guess, y1, k, dt)
+            jac = jax.jacfwd(lambda v: algebraic(pred, theta_s, v, v_guess, y1, k, dt))(w)
             delta = jnp.linalg.solve(jac, g)
             nxt = jnp.clip(w - delta, 0.1 * w, 1e3 * w)
             return jnp.where(jnp.isfinite(nxt), nxt, w), None
 
         w_guess, _ = jax.lax.scan(seed, w_prev, None, length=N_QSS_GUESS)
         z_guess = jnp.log(jnp.maximum(w_guess, jnp.exp(LOG_VACANCY_FLOOR)))
-        guess = jnp.concatenate([pred, z_guess])
+        parts_guess = [pred, z_guess]
+        if carry_vac:
+            parts_guess.append(jnp.log(v_guess)[None])
+        guess = jnp.concatenate(parts_guess)
 
         def residual(x):
-            th, zz = x[:n_s], x[n_s:]
+            th, zz = x[:n_s], x[n_s:n_s + n_q]
             w = jnp.exp(zz)
-            d = dtheta_full(th, w, y1, k)
-            balance = th - theta_s - dt * d[jnp.asarray(states)]
+            theta_v = jnp.exp(x[n_s + n_q]) if carry_vac else None
+            d = dtheta_full(th, w, y1, k, theta_v)
+            balance = th - theta_s - dt * d[idx]
             rows = [None] * n_q
             for a in q_species:
                 rows[q_rows[a]] = dt * d[a]
             if q_vac is not None:
                 rows[q_vac] = jnp.sum(th) - 1.0
-            return jnp.concatenate([balance, jnp.stack(rows)])
-
-        keep = _project if q_vac is not None else _project_dae
+            out = [balance, jnp.stack(rows)]
+            if carry_vac:
+                out.append((theta_v + jnp.sum(th) - 1.0)[None])
+            return jnp.concatenate(out)
 
         def project(x):
-            return jnp.concatenate([keep(x[:n_s]),
+            return jnp.concatenate([_project(x[:n_s]),
                                     jnp.clip(x[n_s:], LOG_VACANCY_FLOOR, LOG_SCALED_CEIL)])
 
         def solve(f, x0):
@@ -1088,6 +1106,7 @@ def _compile_quasi_steady_integrator(mech, solver):
     n_q = len(mech.quasi_steady)
     step_fn = _make_quasi_steady_step(parts, n_q, NEWTON_BUDGETS[solver])
     idx = jnp.asarray(states)
+    n_z = n_q + (1 if _q_vac is None else 0)
 
     @jax.jit
     def integrate_full(k, y, dt, theta0):
@@ -1098,9 +1117,17 @@ def _compile_quasi_steady_integrator(mech, solver):
             nxt, nz, res = step_fn(theta_s, z, y1, k, dt)
             return (nxt, nz, jnp.maximum(worst, res)), (nxt, nz)
 
-        (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, jnp.zeros(n_q), 0.0), y[1:])
+        # ln w starts at 0 (a predictor seed only); a carried ln theta_v starts
+        # at ln(1 - sum theta0), the clean surface's vacancy.
+        z0 = jnp.zeros(n_z)
+        if n_z > n_q:
+            z0 = z0.at[n_q].set(jnp.log(jnp.maximum(1.0 - jnp.sum(th0), jnp.exp(LOG_VACANCY_FLOOR))))
+        (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, z0, 0.0), y[1:])
         traj_s = jnp.vstack([th0[None, :], traj_s])
-        zs = jnp.vstack([jnp.full((1, n_q), LOG_VACANCY_FLOOR), zs])
+        row0 = jnp.full((1, n_z), LOG_VACANCY_FLOOR)
+        if n_z > n_q:
+            row0 = row0.at[0, n_q].set(z0[n_q])
+        zs = jnp.vstack([row0, zs])
         traj = jnp.zeros((traj_s.shape[0], n_ads)).at[:, idx].set(traj_s)
         return traj, traj_s, zs, worst
 
@@ -1115,7 +1142,11 @@ def _compile_quasi_steady_integrator(mech, solver):
         @jax.jit
         def _run(k, y, dt, theta0):
             _traj, traj_s, zs, _worst = integrate_full(k, y, dt, theta0)
-            r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z), y1, k))(traj_s, zs, y)
+            if n_z > n_q:
+                r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z[:n_q]), y1, k,
+                                                     jnp.exp(z[n_q])))(traj_s, zs, y)
+            else:
+                r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z), y1, k))(traj_s, zs, y)
             return r @ coeff
 
         return _run(k, y, dt, theta0)

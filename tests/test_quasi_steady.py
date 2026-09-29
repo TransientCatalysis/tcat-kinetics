@@ -207,3 +207,21 @@ def test_a_reference_that_carries_another_vanished_species_is_refused():
         dict(VACANCY), {"species": "O2*", "reference": {"step": 3, "direction": "forward"}}]
     with pytest.raises(ValueError, match="also carries"):
         mech_mod.from_document(doc)
+
+
+def test_o_star_alone_is_solved_on_a_nearly_saturated_surface():
+    """The vacancy is a remainder here and every O* producer carries it. With
+    k1 at the 8.5 cap the free vacancy is ~1e-6; before ln theta_v was carried
+    as an unknown the step left the manifold (certificate 6.5e62 on the 186 C
+    refit point, 2026-09-29). Now it is the limit of the parent there too."""
+    saturated = dict(PARENT_LOG10, k1=8.5, k2=7.2, k3=5.7, k_3=12.7, k4=6.8)
+    child = _child(OXYGEN)
+    constants = dict(saturated)
+    constants["k_3"] -= 2 * constants.pop("k4")
+    child_prod, traj, worst = _production(child, constants)
+    assert worst <= it.NEWTON_ADMISSIBLE
+    assert (1.0 - traj[1:].sum(axis=1)).min() < 1e-5            # the regime that failed
+    parent_prod, _t, parent_worst = _production(_merged(), dict(saturated, k4=saturated["k4"] + 4,
+                                                                k_3=saturated["k_3"] + 8))
+    assert parent_worst <= it.NEWTON_ADMISSIBLE
+    assert np.max(np.abs(parent_prod[1:] - child_prod[1:])) / np.max(np.abs(child_prod)) < 1e-3
