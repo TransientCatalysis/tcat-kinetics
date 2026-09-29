@@ -100,6 +100,11 @@ JOINT_PARAMETERISATIONS = ("arrhenius-detailed-balance", "tst-detailed-balance")
 #: project's bounds work already argued for; a LOOSE transition state (mobile
 #: desorption) genuinely justifies a positive dS#, and a specification that
 #: wants one declares it per parameter rather than getting it by default.
+#: Bounds for a Briggs-Haldane denominator constant's (dH_Q, dS_Q): Q is a ratio
+#: of two rate constants, so its enthalpy is a barrier DIFFERENCE (either sign)
+#: and its entropy an activation-entropy difference. Wide, and stated.
+Q_BOUNDS = {"dH_kJ": (-250.0, 250.0), "dS_J": (-250.0, 250.0)}
+
 ACTIVATION_BOUNDS = {
     "dH_act_kJ": (0.0, 250.0),
     "dS_act_J_adsorption": (-200.0, 0.0),
@@ -172,6 +177,19 @@ class JointThermoModel:
     delta_nu: np.ndarray            # (n_steps,) gas mole change per step
     fwd_slot: np.ndarray
     rev_slot: np.ndarray
+    #: Positions (into `mech.steps`) of the KINETIC steps -- the ones with a
+    #: (prefactor, barrier) pair. An equilibrated step has none: its K slot is
+    #: filled from the fitted thermochemistry alone, which is the joint model's
+    #: natural, thermodynamically consistent form of "this step is fast".
+    kinetic_positions: tuple = ()
+    #: Positions of the equilibrated steps and their K slots, same order.
+    eq_positions: tuple = ()
+    eq_slot: np.ndarray = None
+    #: Briggs-Haldane denominator constants, each a ratio of rate constants and
+    #: therefore itself Arrhenius-shaped: log10 Q(T) = dS_Q/(R ln10) - dH_Q/(RT ln10).
+    #: One (dH_Q, dS_Q) pair per constant, after the adsorbate block.
+    q_slot: np.ndarray = None
+    q_names: tuple = ()
     #: Which coordinates the forward constants are fitted in. The default
     #: fits (log10A, Ea) per step. `tst-detailed-balance` instead ANCHORS the
     #: prefactor at its transition-state value and fits (dH#, dS#) -- see
@@ -197,21 +215,31 @@ class JointThermoModel:
 
     @property
     def n_steps(self):
-        return len(self.mech.steps)
+        """KINETIC steps: the count the parameter blocks are sized by."""
+        return len(self.kinetic_positions) if self.kinetic_positions else len(self.mech.steps)
 
     @property
     def n_ads(self):
         return len(self.mech.adsorbates)
 
     @property
+    def n_q(self):
+        return len(self.q_names)
+
+    @property
     def n_params(self):
-        return 2 * self.n_steps + 2 * self.n_ads + 1
+        return 2 * self.n_steps + 2 * self.n_ads + 2 * self.n_q + 1
 
     def slices(self):
-        s, a = self.n_steps, self.n_ads
+        s, a, q = self.n_steps, self.n_ads, self.n_q
         return (slice(0, s), slice(s, 2 * s),
                 slice(2 * s, 2 * s + a), slice(2 * s + a, 2 * s + 2 * a),
-                2 * s + 2 * a)
+                2 * s + 2 * a + 2 * q)
+
+    def q_slices(self):
+        s, a, q = self.n_steps, self.n_ads, self.n_q
+        base = 2 * s + 2 * a
+        return slice(base, base + q), slice(base + q, base + 2 * q)
 
     def anchors_at(self, temperature_K, *, pressure_Pa=None, site_area_m2=None):
         """Per-step log10 prefactor anchors at ANY temperature.
@@ -269,8 +297,21 @@ class JointThermoModel:
                    + jnp.asarray(gas_term))
         log10_K = -dg_step / rt_ln10 - jnp.asarray(self.delta_nu) * LOG10_PR
         out = jnp.zeros(self.mech.n_slots)
+        kinetic = jnp.asarray(self.kinetic_positions or tuple(range(len(self.mech.steps))))
         out = out.at[jnp.asarray(self.fwd_slot)].set(log10_kf)
-        out = out.at[jnp.asarray(self.rev_slot)].set(log10_kf - log10_K)
+        has_reverse = jnp.asarray([self.mech.steps[i]["reverse_index"] is not None
+                                   for i in (self.kinetic_positions or range(len(self.mech.steps)))])
+        # a lumped (irreversible-by-construction) step has no reverse slot; its
+        # rev_slot aliases its forward slot and the write is masked to a no-op
+        out = out.at[jnp.asarray(self.rev_slot)].set(
+            jnp.where(has_reverse, log10_kf - log10_K[kinetic], log10_kf))
+        if self.eq_positions:
+            # An equilibrated step: its K straight from the thermochemistry.
+            out = out.at[jnp.asarray(self.eq_slot)].set(log10_K[jnp.asarray(self.eq_positions)])
+        if self.q_names:
+            iqh, iqs = self.q_slices()
+            log10_q = theta[iqs] / (self.mech.gas_constant * LN10) - theta[iqh] * 1000.0 / rt_ln10
+            out = out.at[jnp.asarray(self.q_slot)].set(log10_q)
         return out
 
 
@@ -336,6 +377,8 @@ def build_from_spec(mech, runs) -> JointThermoModel:
         ads_stoich=model.ads_stoich, gas_terms=model.gas_terms,
         delta_nu=model.delta_nu, fwd_slot=model.fwd_slot,
         rev_slot=model.rev_slot,
+        kinetic_positions=model.kinetic_positions, eq_positions=model.eq_positions,
+        eq_slot=model.eq_slot, q_slot=model.q_slot, q_names=model.q_names,
         parameterisation=model.parameterisation,
         prefactor_log10=model.prefactor_log10,
         anchor_species=model.anchor_species,
@@ -356,23 +399,29 @@ def build(mech, runs, gas_parents, *,
     one.
     """
     _validate_parents(mech, gas_parents)
-    # An equilibrated step COULD live here naturally -- log10 K_e(T) is already
-    # what `log10_constants` computes from the fitted (dH_ads, dS_ads), so the
-    # step would drop its (log10A, Ea) pair and write log10 K into its K slot.
-    # What blocks it is bookkeeping: `fwd_slot` / `rev_slot` are integer arrays
-    # used with `.at[].set`, and a sentinel for "no slot" would wrap to the last
-    # slot silently (fragile 45). Named follow-up; refuse until then.
-    from .mechanism import require_kinetic_steps
-
-    require_kinetic_steps(mech, "the joint thermodynamic model (thermo_model.build)")
+    # Equilibrated steps live here naturally: log10 K_e(T) is what
+    # `log10_constants` computes from the fitted (dH_ads, dS_ads), so the step
+    # drops its (prefactor, barrier) pair and writes log10 K into its K slot
+    # (2026-09-28; the slot bookkeeping is index LISTS, never a sentinel that
+    # `.at[].set` would wrap, fragile 45). A kinetic step must still be
+    # reversible with a slot -- detailed balance needs somewhere to put its
+    # reverse -- unless it is a lumped step, whose reverse is inside its
+    # denominator.
     for step in mech.steps:
-        if step["reverse_index"] is None:
+        if step["equilibrium_index"] is not None:
+            continue
+        if step["reverse_index"] is None and step["denominator"] is None \
+                and step["rate_sites"] == step["sites_left"]:
             raise ValueError(
                 f"step {step['name']!r} is irreversible; detailed balance has "
                 "no slot for its reverse constant. Use the fully-reversible "
                 "specification -- reversibility here is a constraint, not a "
                 "freedom, so it costs no parameters."
             )
+    kinetic_positions = tuple(i for i, s in enumerate(mech.steps) if s["equilibrium_index"] is None)
+    eq_positions = tuple(i for i, s in enumerate(mech.steps) if s["equilibrium_index"] is not None)
+    q_terms = [(s["step_number"], term) for s in mech.steps if s["denominator"]
+               for term in s["denominator"]["terms"] if term.get("derived") is None]
 
     n_ads = len(mech.adsorbates)
     parent_matrix = np.zeros((n_ads, len(mech.gas)))
@@ -403,21 +452,25 @@ def build(mech, runs, gas_parents, *,
                       for name in mech.gas])
         gas_terms[r] = effective_gas @ g
 
-    n_steps = len(mech.steps)
-    forwards = [mech.constant_names[s["forward_index"]] for s in mech.steps]
+    kinetic_steps = [mech.steps[i] for i in kinetic_positions]
+    n_steps = len(kinetic_steps)
+    forwards = [mech.constant_names[s["forward_index"]] for s in kinetic_steps]
+    q_names = tuple(term["name"] for _i, term in q_terms)
+    n_q = len(q_names)
 
     # Which anchor each forward step gets, under the TST parameterisation. The
     # test is whether the FORWARD side consumes a gas molecule: adsorption is
     # collision-limited, everything else -- including DESORPTION, whose product
     # is a gas -- is a surface process at kT/h. Reading it off `gas_reactant` is
     # the same rule the mole-fraction/partial-pressure conversion already uses.
-    anchor_species = tuple(step["gas_reactant"] for step in mech.steps)
+    anchor_species = tuple(step["gas_reactant"] for step in kinetic_steps)
 
     if parameterisation == "tst-detailed-balance":
         names = ([f"dSact_{n}" for n in forwards]
                  + [f"dHact_{n}" for n in forwards]
                  + [f"dH_{a}" for a in mech.adsorbates]
                  + [f"dS_{a}" for a in mech.adsorbates]
+                 + [f"dH_{q}" for q in q_names] + [f"dS_{q}" for q in q_names]
                  + ["log10_scale"])
         ds_lower = np.array([
             ACTIVATION_BOUNDS["dS_act_J_adsorption" if s is not None
@@ -431,11 +484,13 @@ def build(mech, runs, gas_parents, *,
             ds_lower, np.full(n_steps, ACTIVATION_BOUNDS["dH_act_kJ"][0]),
             np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][0]),
             np.full(n_ads, DEFAULT_BOUNDS["dS_J"][0]),
+            np.full(n_q, Q_BOUNDS["dH_kJ"][0]), np.full(n_q, Q_BOUNDS["dS_J"][0]),
             [LOG10_SCALE_BOUNDS[0]]])
         upper = np.concatenate([
             ds_upper, np.full(n_steps, ACTIVATION_BOUNDS["dH_act_kJ"][1]),
             np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][1]),
             np.full(n_ads, DEFAULT_BOUNDS["dS_J"][1]),
+            np.full(n_q, Q_BOUNDS["dH_kJ"][1]), np.full(n_q, Q_BOUNDS["dS_J"][1]),
             [LOG10_SCALE_BOUNDS[1]]])
         prefactor = np.zeros((len(runs), n_steps))
         for r, run in enumerate(runs):
@@ -451,18 +506,21 @@ def build(mech, runs, gas_parents, *,
                  + [f"Ea_{n}" for n in forwards]
                  + [f"dH_{a}" for a in mech.adsorbates]
                  + [f"dS_{a}" for a in mech.adsorbates]
+                 + [f"dH_{q}" for q in q_names] + [f"dS_{q}" for q in q_names]
                  + ["log10_scale"])
         lower = np.concatenate([
             np.full(n_steps, DEFAULT_BOUNDS["log10A"][0]),
             np.full(n_steps, DEFAULT_BOUNDS["Ea_kJ"][0]),
             np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][0]),
             np.full(n_ads, DEFAULT_BOUNDS["dS_J"][0]),
+            np.full(n_q, Q_BOUNDS["dH_kJ"][0]), np.full(n_q, Q_BOUNDS["dS_J"][0]),
             [LOG10_SCALE_BOUNDS[0]]])
         upper = np.concatenate([
             np.full(n_steps, DEFAULT_BOUNDS["log10A"][1]),
             np.full(n_steps, DEFAULT_BOUNDS["Ea_kJ"][1]),
             np.full(n_ads, DEFAULT_BOUNDS["dH_kJ"][1]),
             np.full(n_ads, DEFAULT_BOUNDS["dS_J"][1]),
+            np.full(n_q, Q_BOUNDS["dH_kJ"][1]), np.full(n_q, Q_BOUNDS["dS_J"][1]),
             [LOG10_SCALE_BOUNDS[1]]])
         prefactor = None
         anchor_species = ()
@@ -472,8 +530,14 @@ def build(mech, runs, gas_parents, *,
         names=tuple(names), lower=lower, upper=upper,
         ads_stoich=np.vstack(ads_rows), gas_terms=gas_terms,
         delta_nu=np.asarray(delta_nu),
-        fwd_slot=np.asarray([s["forward_index"] for s in mech.steps]),
-        rev_slot=np.asarray([s["reverse_index"] for s in mech.steps]),
+        fwd_slot=np.asarray([s["forward_index"] for s in kinetic_steps], dtype=int),
+        rev_slot=np.asarray([s["reverse_index"] if s["reverse_index"] is not None
+                             else s["forward_index"] for s in kinetic_steps], dtype=int),
+        kinetic_positions=kinetic_positions,
+        eq_positions=eq_positions,
+        eq_slot=np.asarray([mech.steps[i]["equilibrium_index"] for i in eq_positions], dtype=int),
+        q_slot=np.asarray([term["slot"] for _i, term in q_terms], dtype=int),
+        q_names=q_names,
         parameterisation=parameterisation,
         prefactor_log10=prefactor,
         anchor_species=anchor_species,

@@ -147,20 +147,24 @@ def _compile_kinetic_part(mech, kinetic):
             fwd = fwd * theta_v ** step["rate_sites"]
             if step["gas_reactant"] is not None:
                 fwd = fwd * y[gas_index[step["gas_reactant"]]]
+
+            net = fwd
+            if step["reverse_index"] is not None:
+                rev = k[step["reverse_index"]]
+                for idx, stoich in step["products"].items():
+                    rev = rev * theta[idx] ** stoich
+                rev = rev * theta_v ** step["sites_right"]
+                if step["gas_product"] is not None:
+                    rev = rev * y[gas_index[step["gas_product"]]]
+                net = fwd - rev
             if step["denominator"] is not None:
-                fwd = fwd / _denominator_at(step, theta, theta_v, y, k, gas_index)
-
-            if step["reverse_index"] is None:
-                out.append(fwd)
-                continue
-
-            rev = k[step["reverse_index"]]
-            for idx, stoich in step["products"].items():
-                rev = rev * theta[idx] ** stoich
-            rev = rev * theta_v ** step["sites_right"]
-            if step["gas_product"] is not None:
-                rev = rev * y[gas_index[step["gas_product"]]]
-            out.append(fwd - rev)
+                # One denominator for BOTH directions: the reversible
+                # Briggs-Haldane law (k_p Pf - K_rev Pr) / (1 + Q m) shares it, and
+                # that is what keeps the lumped step's equilibrium (net = 0 at
+                # K_rev Pr = k_p Pf) independent of Q -- detailed balance on the
+                # numerator alone.
+                net = net / _denominator_at(step, theta, theta_v, y, k, gas_index)
+            out.append(net)
         return jnp.stack(out)
 
     def dtheta_dt(theta, y, k):

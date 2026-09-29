@@ -58,6 +58,9 @@ class Mechanism:
     #: integrator sees, but they are not fitted, carry no bounds, and never
     #: appear in a covariance. `thermo.closure_map` computes them.
     derived_names: tuple[str, ...] = ()
+    #: Denominator constants computed from two other slots (`{name, kind, of}`),
+    #: in `derived_names` order after the closure steps' slots.
+    derived_terms: tuple[dict, ...] = ()
 
     @property
     def equilibrated_steps(self) -> tuple[int, ...]:
@@ -70,8 +73,7 @@ class Mechanism:
         computes a different model with no error. `require_kinetic_steps` is
         the refusal to call.
         """
-        return tuple(i for i, s in enumerate(self.steps)
-                     if s["constraint"] and s["constraint"]["kind"] == "equilibrated")
+        return tuple(i for i, s in enumerate(self.steps) if s["equilibrium_index"] is not None)
 
     @property
     def n_constants(self) -> int:
@@ -162,7 +164,20 @@ def from_document(document: dict) -> Mechanism:
 
         constraint = raw.get("constraint")
         equilibrium_index = None
-        if constraint and constraint["kind"] == "equilibrated":
+        closure_equilibrated = bool(constraint and constraint["kind"] == "thermodynamic_closure"
+                                    and constraint.get("equilibrated"))
+        if closure_equilibrated:
+            # The thermodynamically consistent "this step is fast": no rate
+            # constant at all, K derived by closure (a DERIVED slot assigned
+            # in the second pass), rate a multiplier. Nothing is assumed about
+            # the direction and the cycle constraint still holds.
+            if not raw["reversible"]:
+                raise ValueError(
+                    f"step {i} ({raw.get('name', equation)!r}) is closure-equilibrated but "
+                    "not reversible; an equilibrium needs both directions")
+            forward_index = None
+            reverse_index = None
+        elif constraint and constraint["kind"] == "equilibrated":
             # A quasi-equilibrated step has no rate constants: k_i and k_-i have
             # gone to infinity at a fixed ratio, and that ratio is the ONE free
             # parameter left, packed in step order like the constants it
@@ -195,8 +210,11 @@ def from_document(document: dict) -> Mechanism:
             block = rate_law["denominator"]
             terms = []
             for term in block["terms"]:
-                slot = len(names)
-                names.append(term["constant"])
+                if term.get("derived"):
+                    slot = None                      # a derived slot, assigned in the second pass
+                else:
+                    slot = len(names)
+                    names.append(term["constant"])
                 factors = {}
                 for key, power in term["factors"].items():
                     if key == "*":
@@ -209,7 +227,8 @@ def from_document(document: dict) -> Mechanism:
                         raise ValueError(
                             f"step {i}: denominator factor {key!r} is neither an adsorbate, "
                             "'*' nor a gas species")
-                terms.append({"slot": slot, "name": term["constant"], **factors})
+                terms.append({"slot": slot, "name": term["constant"],
+                              "derived": term.get("derived"), **factors})
             denominator = {"constant_term": float(block.get("constant_term", 1.0)), "terms": terms}
 
         steps.append({
@@ -247,20 +266,38 @@ def from_document(document: dict) -> Mechanism:
     # difference is who fills the slot (the optimiser, or thermo.closure_map).
     # Assigned after the free names so that adding a closure to a specification
     # never renumbers the fitted vector, which would silently re-map every
-    # bound, pin, and covariance row.
+    # bound, pin, and covariance row. A closure-equilibrated step's derived slot
+    # is its K; a denominator term marked `derived` gets a slot too, computed
+    # from the two slots it names. Order: closure steps in step order, then
+    # derived denominator terms in step order -- `thermo.closure_map` emits in
+    # exactly this order and a test holds the two together.
     derived: list[str] = []
+    derived_terms: list[dict] = []
     for step in steps:
         constraint = step["constraint"]
         if (step["reversible"] and constraint
                 and constraint["kind"] == "thermodynamic_closure"):
-            step["reverse_index"] = len(names) + len(derived)
-            derived.append(f"k_{step['step_number']}~closure")
+            if constraint.get("equilibrated"):
+                step["equilibrium_index"] = len(names) + len(derived)
+                derived.append(f"K{step['step_number']}~closure")
+            else:
+                step["reverse_index"] = len(names) + len(derived)
+                derived.append(f"k_{step['step_number']}~closure")
+    for step in steps:
+        if step["denominator"] is None:
+            continue
+        for term in step["denominator"]["terms"]:
+            if term.get("derived") is not None:
+                term["slot"] = len(names) + len(derived)
+                derived.append(term["name"])
+                derived_terms.append({"name": term["name"], **term["derived"]})
 
     return Mechanism(
         spec_id=document["spec_id"],
         name=document.get("name", document["spec_id"]),
         constant_names=tuple(names),
         derived_names=tuple(derived),
+        derived_terms=tuple(derived_terms),
         adsorbates=adsorbates,
         gas=gas,
         steps=tuple(steps),

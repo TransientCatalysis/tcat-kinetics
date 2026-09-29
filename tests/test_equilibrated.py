@@ -173,28 +173,142 @@ def test_verify_against_discopt_refuses_an_equilibrated_mechanism_with_discopts_
         it.verify_against_discopt(child, np.ones(child.n_constants), 460.0)
 
 
-def test_closure_map_refuses_a_spec_that_also_carries_an_equilibrated_step():
-    from tcat_kinetics import thermo
-
+def _closure_document():
     closure = SPECS / "model-spec-co-ox-reversible.json"
     if not closure.exists():
         pytest.skip("closure example not generated")
-    doc = _equilibrated(json.loads(closure.read_text("utf-8")), 0)
+    return json.loads(closure.read_text("utf-8"))
+
+
+def _log10_vector(mech, extra=None):
+    log10 = dict(LOG10_K, **(extra or {}))
+    return np.asarray([log10[n] for n in mech.constant_names])
+
+
+def test_closure_map_takes_a_free_equilibrated_step_and_derives_the_same_reverse_as_the_parent():
+    """Equilibrating S1 at K1 = k1/k_1 changes nothing about the closure cycle,
+    so k_4~closure must come out identical; the K row is the (kf, kr) row with
+    the ratio already taken."""
+    from tcat_kinetics import thermo
+
+    parent = mech_mod.from_document(_closure_document())
+    child = mech_mod.from_document(_equilibrated(_closure_document(), 0))
+    assert child.derived_names == ("k_4~closure",)
+    cm_parent = thermo.closure_map(parent, 460.0)
+    cm_child = thermo.closure_map(child, 460.0)
+    K1 = LOG10_K["k1"] - LOG10_K["k_1"]
+    ext_parent = np.asarray(cm_parent.extend_log10(_log10_vector(parent)))
+    ext_child = np.asarray(cm_child.extend_log10(_log10_vector(child, {"K1": K1})))
+    np.testing.assert_allclose(np.log10(ext_child[-1]), np.log10(ext_parent[-1]), atol=1e-10)
+    assert cm_child.derived_names == cm_parent.derived_names
+
+
+def test_a_closure_equilibrated_step_derives_its_K_from_the_other_constants_and_drops_its_forward():
+    """`constraint: {thermodynamic_closure, equilibrated: true}`: the step keeps
+    neither constant; its K is what closure fixes. Equal to the parent's
+    k4 - k_4~closure for ANY k4, because k4 cancels out of that difference."""
+    from tcat_kinetics import thermo
+
+    doc = _closure_document()
+    doc["mechanism"]["steps"][3]["constraint"]["equilibrated"] = True
+    doc["free_parameters"] = [p for p in doc["free_parameters"] if p["name"] != "k4"]
+    child = mech_mod.from_document(doc)
+    parent = mech_mod.from_document(_closure_document())
+    assert "k4" not in child.constant_names and child.derived_names == ("K4~closure",)
+    assert child.steps[3]["equilibrium_index"] == child.n_constants
+    assert child.equilibrated_steps == (3,)
+    cm_child = thermo.closure_map(child, 460.0)
+    cm_parent = thermo.closure_map(parent, 460.0)
+    for k4 in (1.0, 3.6, 9.0):
+        ext_parent = np.asarray(cm_parent.extend_log10(_log10_vector(parent, {"k4": k4})))
+        parent_K4 = k4 - np.log10(ext_parent[-1])
+        ext_child = np.asarray(cm_child.extend_log10(_log10_vector(child)))
+        np.testing.assert_allclose(np.log10(ext_child[-1]), parent_K4, atol=1e-10)
+    # and the DAE path reads the derived K straight from the extended vector
+    integrate, _production = it.compile_integrator(child)
+    k_full = cm_child.extend_log10(_log10_vector(child))
+    traj, worst = integrate(k_full, _switching_gas(201), DT, jnp.zeros(4))
+    assert float(worst) < 1e-9 and bool(jnp.isfinite(traj).all())
+
+
+def test_a_derived_denominator_constant_is_the_affine_ratio_or_product_of_the_slots_it_names():
+    from tcat_kinetics import thermo
+
+    doc = _closure_document()
+    doc["mechanism"]["steps"][3] = {
+        "equation": "CO* + O* -> CO2 + 2 *", "reversible": False, "name": "S4+S5 Briggs-Haldane",
+        "rate_law": {"denominator": {"constant_term": 1.0,
+                                     "terms": [{"constant": "Q4a", "factors": {"*": 1},
+                                                "derived": {"kind": "ratio", "of": ["k_3", "k4"]}}]}}}
+    doc["mechanism"]["steps"][3]["constraint"] = None
+    del doc["mechanism"]["steps"][4]
+    doc["mechanism"]["adsorbates"] = [a for a in doc["mechanism"]["adsorbates"] if a["name"] != "CO2*"]
+    doc["free_parameters"] = [p for p in doc["free_parameters"] if p["name"] not in ("k_4", "k5", "k_5")]
+    doc["free_parameters"].append({"name": "k5", "bounds": [-21.0, 21.0]})
     mech = mech_mod.from_document(doc)
-    with pytest.raises(ValueError, match="closure_map"):
-        thermo.closure_map(mech, 460.0)
+    assert mech.derived_names == ("Q4a",) and mech.steps[3]["denominator"]["terms"][0]["slot"] == mech.n_constants
+    cm = thermo.closure_map(mech, 460.0)
+    assert cm is not None and cm.derived_names == ("Q4a",)
+    ext = np.asarray(cm.extend_log10(_log10_vector(mech)))
+    np.testing.assert_allclose(np.log10(ext[-1]), LOG10_K["k_3"] - LOG10_K["k4"], atol=1e-12)
 
 
-def test_the_joint_thermo_model_refuses_an_equilibrated_step_by_name():
+def _thermo_document():
+    thermo_spec = SPECS / "model-spec-co-ox-thermo.json"
+    if not thermo_spec.exists():
+        pytest.skip("thermo example not generated")
+    return json.loads(thermo_spec.read_text("utf-8"))
+
+
+def test_the_joint_thermo_model_writes_an_equilibrated_steps_K_from_the_fitted_thermochemistry():
+    """Dropping S2's (prefactor, barrier) pair loses two parameters and nothing
+    else: every other slot is bit-identical to the parent model at the same
+    thermochemistry, and the K slot is the parent's log10 kf - log10 kr."""
     from tcat_kinetics import thermo_model
 
-    thermo = SPECS / "model-spec-co-ox-thermo.json"
-    if not thermo.exists():
-        pytest.skip("thermo example not generated")
-    doc = _equilibrated(json.loads(thermo.read_text("utf-8")), 1)
+    parent = thermo_model.build_from_spec(mech_mod.from_document(_thermo_document()), [])
+    child = thermo_model.build_from_spec(
+        mech_mod.from_document(_equilibrated(_thermo_document(), 1)), [])
+    assert child.n_params == parent.n_params - 2
+    assert child.kinetic_positions == (0, 2, 3, 4) and child.eq_positions == (1,)
+    rng = np.random.default_rng(3)
+    theta_p = parent.lower + rng.uniform(0.2, 0.8, parent.n_params) * (parent.upper - parent.lower)
+    drop = [parent.names.index("log10A_k2"), parent.names.index("Ea_k2")]
+    theta_c = np.delete(theta_p, drop)
+    gas = np.zeros(len(parent.mech.steps))
+    kp = np.asarray(parent.log10_constants(jnp.asarray(theta_p), 460.0, gas))
+    kc = np.asarray(child.log10_constants(jnp.asarray(theta_c), 460.0, gas))
+    pm, cm = parent.mech, child.mech
+    for name in cm.constant_names:
+        if name == "K2":
+            expected = kp[pm.constant_names.index("k2")] - kp[pm.constant_names.index("k_2")]
+        else:
+            expected = kp[pm.constant_names.index(name)]
+        np.testing.assert_allclose(kc[cm.constant_names.index(name)], expected, atol=1e-12, err_msg=name)
+
+
+def test_the_joint_thermo_model_gives_a_briggs_haldane_constant_an_enthalpy_entropy_pair():
+    from tcat_kinetics import thermo_model
+    from tcat_kinetics.thermo import LN10
+
+    doc = _thermo_document()
+    doc["mechanism"]["steps"][3] = {
+        "equation": "CO* + O* -> CO2 + 2 *", "reversible": False, "name": "S4+S5 Briggs-Haldane",
+        "rate_law": {"denominator": {"constant_term": 1.0,
+                                     "terms": [{"constant": "Q4a", "factors": {"*": 1}}]}}}
+    del doc["mechanism"]["steps"][4]
+    doc["mechanism"]["adsorbates"] = [a for a in doc["mechanism"]["adsorbates"] if a["name"] != "CO2*"]
     mech = mech_mod.from_document(doc)
-    with pytest.raises(ValueError, match="S2 O2 adsorption"):
-        thermo_model.build_from_spec(mech, [])
+    model = thermo_model.build_from_spec(mech, [])
+    assert model.q_names == ("Q4a",) and "dH_Q4a" in model.names and "dS_Q4a" in model.names
+    theta = 0.5 * (model.lower + model.upper)
+    theta[model.names.index("dH_Q4a")] = 12.0      # kJ/mol
+    theta[model.names.index("dS_Q4a")] = -30.0     # J/(mol K)
+    T = 460.0
+    k = np.asarray(model.log10_constants(jnp.asarray(theta), T, np.zeros(len(mech.steps))))
+    R = mech.gas_constant
+    expected = -30.0 / (R * LN10) - 12.0e3 / (R * T * LN10)
+    np.testing.assert_allclose(k[mech.constant_names.index("Q4a")], expected, atol=1e-12)
 
 
 def test_the_gas_affine_decomposition_refuses_an_equilibrated_step():
