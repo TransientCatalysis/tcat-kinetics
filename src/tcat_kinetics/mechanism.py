@@ -61,6 +61,17 @@ class Mechanism:
     #: Denominator constants computed from two other slots (`{name, kind, of}`),
     #: in `derived_names` order after the closure steps' slots.
     derived_terms: tuple[dict, ...] = ()
+    #: Species in a quasi-steady-state limit (`mechanism.quasi_steady`), in
+    #: declaration order: ``{"species", "index" (adsorbate index, None for the
+    #: vacancy), "reference": (step_number, direction)}``. Their coverage is
+    #: identically zero; a SCALED coverage w is an algebraic unknown of the
+    #: step, and the reference term carries no constant. Empty for every
+    #: mechanism before 2026-09-29.
+    quasi_steady: tuple[dict, ...] = ()
+
+    @property
+    def quasi_steady_species(self) -> tuple[str, ...]:
+        return tuple(q["species"] for q in self.quasi_steady)
 
     @property
     def equilibrated_steps(self) -> tuple[int, ...]:
@@ -151,6 +162,11 @@ def from_document(document: dict) -> Mechanism:
     body = document["mechanism"]
     adsorbates = tuple(a["name"] for a in body["adsorbates"])
     gas = tuple(g["name"] for g in body["gas"])
+    quasi_steady = _parse_quasi_steady(body, adsorbates)
+    # (step_number, direction) of every reference term: the term carries no
+    # constant slot, because in the limit its constant is what the scaled
+    # coverage is measured in (see `_parse_quasi_steady`).
+    unit_terms = {q["reference"] for q in quasi_steady}
 
     steps = []
     names: list[str] = []
@@ -193,10 +209,12 @@ def from_document(document: dict) -> Mechanism:
             equilibrium_index = len(names)
             names.append(f"K{i}")
         else:
-            forward_index = len(names)
-            names.append(f"k{i}")
+            forward_index = None
+            if (i, "forward") not in unit_terms:
+                forward_index = len(names)
+                names.append(f"k{i}")
             reverse_index = None
-            if raw["reversible"] and not constraint:
+            if raw["reversible"] and not constraint and (i, "reverse") not in unit_terms:
                 reverse_index = len(names)
                 names.append(f"k_{i}")
         # A rational rate law's denominator constants are FREE parameters,
@@ -258,6 +276,11 @@ def from_document(document: dict) -> Mechanism:
             "forward_index": forward_index,
             "reverse_index": reverse_index,
             "equilibrium_index": equilibrium_index,
+            #: True when that direction is a quasi-steady REFERENCE term: its
+            #: constant is 1 (no slot). Only `integrate`'s quasi-steady path reads
+            #: it; every other slot reader refuses the mechanism first.
+            "forward_unit": (i, "forward") in unit_terms,
+            "reverse_unit": (i, "reverse") in unit_terms,
         })
 
     # Second pass: a step whose reverse is fixed by thermodynamic closure gets a
@@ -292,7 +315,10 @@ def from_document(document: dict) -> Mechanism:
                 derived.append(term["name"])
                 derived_terms.append({"name": term["name"], **term["derived"]})
 
+    if quasi_steady:
+        _check_quasi_steady(quasi_steady, steps, adsorbates)
     return Mechanism(
+        quasi_steady=quasi_steady,
         spec_id=document["spec_id"],
         name=document.get("name", document["spec_id"]),
         constant_names=tuple(names),
@@ -306,6 +332,106 @@ def from_document(document: dict) -> Mechanism:
         parameter_transform=document.get("parameter_transform", "none"),
         document=document,
     )
+
+
+def _parse_quasi_steady(body: dict, adsorbates) -> tuple[dict, ...]:
+    """Read `mechanism.quasi_steady`: species whose coverage vanishes in a limit.
+
+    THE LIMIT. For species X, every rate term carrying theta_X^p has its constant
+    taken to infinity as lambda^p while theta_X -> 0 as 1/lambda; w_X = lambda
+    theta_X stays finite and every such term stays finite. What is left is a
+    mechanism in which theta_X is zero, w_X is an algebraic unknown fixed by X's
+    own balance (for the vacancy: by the site balance of what remains), and the
+    constants survive only as k / k_ref^p -- rescaling lambda moves every one of
+    them and w_X together. So one term, the reference, carries theta_X to the
+    first power and NO constant, and w_X is in its units. For the vacancy this is
+    the saturated-surface limit: every step that consumes a free site infinitely
+    fast, the surface full, the site balance an algebraic row.
+    """
+    raw = body.get("quasi_steady") or []
+    out = []
+    seen = set()
+    for entry in raw:
+        name = entry["species"]
+        if name in seen:
+            raise ValueError(f"quasi_steady: {name!r} is declared twice")
+        seen.add(name)
+        if name == "*":
+            index = None
+        elif name in adsorbates:
+            index = adsorbates.index(name)
+        else:
+            raise ValueError(
+                f"quasi_steady: {name!r} is neither '*' nor a declared adsorbate {list(adsorbates)}")
+        ref = entry["reference"]
+        out.append({"species": name, "index": index,
+                    "reference": (int(ref["step"]), str(ref["direction"]))})
+    return tuple(out)
+
+
+def species_power(step: dict, direction: str, species_index) -> int:
+    """The power of one species' coverage in one rate term (None = the vacancy)."""
+    if direction == "forward":
+        if species_index is None:
+            return int(step["rate_sites"])
+        return int(step["reactants"].get(species_index, 0))
+    if species_index is None:
+        return int(step["sites_right"])
+    return int(step["products"].get(species_index, 0))
+
+
+def _check_quasi_steady(quasi_steady, steps, adsorbates) -> None:
+    """The limit is taken on MASS-ACTION terms only, and each reference must be
+    able to carry its species' scale. Refused by name rather than integrated
+    wrongly: a denominator, a lumped exponent, an equilibrated or closed step
+    beside a quasi-steady species each change what the scaling means, and none
+    is needed for the case that motivated this (CO oxidation, 2026-09-29)."""
+    for step in steps:
+        if (step["denominator"] is not None or step["rate_sites"] != step["sites_left"]
+                or step["constraint"] is not None):
+            raise ValueError(
+                f"step {step['step_number']} ({step['name']!r}) carries a rate law or a "
+                f"constraint; a quasi-steady species ({[q['species'] for q in quasi_steady]}) "
+                "is supported beside mass-action steps only")
+    for q in quasi_steady:
+        number, direction = q["reference"]
+        if not 1 <= number <= len(steps):
+            raise ValueError(f"quasi_steady {q['species']!r}: reference step {number} does not exist")
+        step = steps[number - 1]
+        if direction == "reverse" and not step["reversible"]:
+            raise ValueError(f"quasi_steady {q['species']!r}: step {number} has no reverse term")
+        if species_power(step, direction, q["index"]) != 1:
+            raise ValueError(
+                f"quasi_steady {q['species']!r}: the reference term (step {number}, {direction}) "
+                f"must carry theta_{q['species']} to the first power; it carries it to the "
+                f"{species_power(step, direction, q['index'])}")
+        others = [o["species"] for o in quasi_steady if o is not q
+                  and species_power(step, direction, o["index"]) != 0]
+        if others:
+            raise ValueError(
+                f"quasi_steady {q['species']!r}: the reference term (step {number}, {direction}) "
+                f"also carries {others}; its constant could not be 1 in both units")
+        if q["index"] is not None and all(species_power(s, d, q["index"]) == 0
+                                          for s in steps for d in ("forward", "reverse")
+                                          if d == "forward" or s["reversible"]):
+            raise ValueError(f"quasi_steady {q['species']!r}: no rate term carries it")
+
+
+def require_no_quasi_steady(mech: "Mechanism", where: str) -> None:
+    """Refuse a mechanism with a quasi-steady species, naming the caller.
+
+    Its reference terms have no constant slot (`forward_index` is None), and
+    under JAX ``k[None]`` BROADCASTS instead of raising (fragile 45), so any
+    slot reader that did not refuse would integrate a different model under
+    the same specification id. Only `integrate`'s quasi-steady path reads it.
+    """
+    if mech.quasi_steady:
+        raise ValueError(
+            f"{mech.spec_id}: {where} does not implement quasi-steady species, and this "
+            f"mechanism declares {list(mech.quasi_steady_species)} quasi-steady. The "
+            "gradientless integrator (`compile_integrator` without a reactor block) solves "
+            "them as algebraic unknowns; the bed, the error-controlled solver, the "
+            "simultaneous transcriptions, closure and the joint model do not yet.")
 
 
 def require_mass_action_rates(mech: Mechanism, where: str, *, allow_denominator=False) -> None:
@@ -335,7 +461,9 @@ def require_kinetic_steps(mech: Mechanism, where: str) -> None:
     calls this first unless it implements the equilibrium constraint itself
     (today: the gradientless DAE path in `integrate.compile_integrator`). The
     refusal is here rather than at each site so the message is one message.
+    A quasi-steady species is refused here too: it removes slots the same way.
     """
+    require_no_quasi_steady(mech, where)
     if not mech.equilibrated_steps:
         return
     names = [mech.steps[i]["name"] for i in mech.equilibrated_steps]
@@ -382,9 +510,16 @@ def to_discopt_spec(mech: Mechanism, constants, temperature_K, **gas_fractions) 
                 "name": step["name"],
             })
             continue
-        kf = float(constants[step["forward_index"]])
+        # A quasi-steady reference term has no slot; its constant is 1 in the
+        # scaled units. Structure (element and site balance) is all a discopt
+        # spec is used for on such a mechanism: discopt cannot integrate the
+        # limit, and nothing here asks it to.
+        kf = 1.0 if step.get("forward_unit") else float(constants[step["forward_index"]])
         entry = {"equation": step["equation"], "kf": kf, "name": step["name"]}
-        if step["reverse_index"] is not None and (
+        if step.get("reverse_unit"):
+            entry["equation"] = step["equation"].replace("->", "<=>")
+            entry["Keq"] = kf
+        elif step["reverse_index"] is not None and (
                 step["reverse_index"] < mech.n_constants or have_derived):
             kr = float(constants[step["reverse_index"]])
             entry["equation"] = step["equation"].replace("->", "<=>")

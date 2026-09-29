@@ -97,6 +97,12 @@ def _compile_kinetic_part(mech, kinetic):
     ``rates`` returns one entry per step in ``kinetic``, in that order; the DAE
     path re-interleaves them with the multipliers in specification order.
     """
+    from .mechanism import require_no_quasi_steady
+
+    # The shared mass-action body reads a slot for every term; a quasi-steady
+    # reference term has none (fragile 45: k[None] broadcasts). One refusal
+    # here covers compile_rhs, the DAE path, and everything built on them.
+    require_no_quasi_steady(mech, "the mass-action rate body")
     n_ads = len(mech.adsorbates)
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
@@ -738,6 +744,8 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     property of the mechanism, hashed through its specification. For a
     mechanism without such steps this function is what it was, bit for bit.
     """
+    if mech.quasi_steady:
+        return _compile_quasi_steady_integrator(mech, solver)
     lumped = any(s["rate_sites"] < 0 for s in mech.steps)
     if mech.equilibrated_steps and lumped:
         raise ValueError(
@@ -862,6 +870,253 @@ def _compile_dae_integrator(mech, solver):
             r_kin = jax.vmap(at)(traj, y)
             r_all = jnp.concatenate([r_kin, extents / dt], axis=1)[:, order]
             return r_all @ coeff
+
+        return _run(k, y, dt, theta0)
+
+    return integrate, production
+
+
+# ------------------------------------------------ quasi-steady species
+
+#: Upper clip of ln w in the globalisation phase: a scaled coverage of e^80 is
+#: far beyond any constant the box admits; the clip only stops a projected
+#: iterate from overflowing exp.
+LOG_SCALED_CEIL = 80.0
+
+#: Newton iterations on the algebraic rows alone (coverages held at the
+#: predictor) that seed ln w before the full solve. In w, not ln w: for a row
+#: linear in w (every vacancy-limit row with single-site adsorption) one
+#: iteration is exact, where Newton in ln w walks one e-fold per iteration.
+N_QSS_GUESS = 12
+
+
+def compile_quasi_steady_rhs(mech):
+    """Rates for a mechanism with quasi-steady species (`mechanism.quasi_steady`).
+
+    In the limit a species X has coverage zero and a SCALED coverage w_X is an
+    unknown: each rate term carrying theta_X^p reads w_X^p instead, with its
+    constant already divided by the reference's (the specification carries k /
+    k_ref^p), and the reference term reads its constant as 1. For the vacancy
+    the remaining coverages sum to one exactly -- the saturated surface -- and
+    no term reads 1 - sum(theta); for an adsorbate X the vacancy is the
+    remainder of the others, since theta_X is zero.
+
+    Returns ``(rates, dtheta_full, states, q_rows, q_vac)``: ``rates(theta_s, w,
+    y, k)`` per step in specification order; ``dtheta_full`` the stoichiometric
+    sum over EVERY adsorbate (the quasi-steady ones' entries are their
+    algebraic balances); ``states`` the indices of the adsorbates that remain
+    states; ``q_rows`` maps a quasi-steady adsorbate's index to its position in
+    w; ``q_vac`` the vacancy's position in w, or None.
+    """
+    if not mech.quasi_steady:
+        raise ValueError(f"{mech.spec_id} declares no quasi-steady species; use compile_rhs")
+    if mech.equilibrated_steps:
+        raise ValueError(f"{mech.spec_id}: quasi-steady species beside equilibrated steps are "
+                         "a named follow-up")
+    n_ads = len(mech.adsorbates)
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+    q_rows = {q["index"]: j for j, q in enumerate(mech.quasi_steady) if q["index"] is not None}
+    q_vac = next((j for j, q in enumerate(mech.quasi_steady) if q["index"] is None), None)
+    states = [a for a in range(n_ads) if a not in q_rows]
+    position = {a: j for j, a in enumerate(states)}
+    for step in mech.steps:
+        for e in (step["sites_left"], step["sites_right"], step["rate_sites"],
+                  *step["reactants"].values(), *step["products"].values()):
+            if float(e) != int(e):
+                raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
+
+    def term(step, direction, theta_s, w, y, k):
+        if direction == "forward":
+            value = 1.0 if step["forward_unit"] else k[step["forward_index"]]
+            species, sites, gas = step["reactants"], step["rate_sites"], step["gas_reactant"]
+        else:
+            value = 1.0 if step["reverse_unit"] else k[step["reverse_index"]]
+            species, sites, gas = step["products"], step["sites_right"], step["gas_product"]
+        for idx, stoich in species.items():
+            if idx in q_rows:
+                value = value * w[q_rows[idx]] ** stoich
+            else:
+                value = value * theta_s[position[idx]] ** stoich
+        if sites:
+            if q_vac is not None:
+                value = value * w[q_vac] ** sites
+            else:
+                value = value * (1.0 - jnp.sum(theta_s)) ** sites
+        if gas is not None:
+            value = value * y[gas_index[gas]]
+        return value
+
+    def rates(theta_s, w, y, k):
+        out = []
+        for step in mech.steps:
+            net = term(step, "forward", theta_s, w, y, k)
+            if step["reversible"]:
+                net = net - term(step, "reverse", theta_s, w, y, k)
+            out.append(net)
+        return jnp.stack(out)
+
+    def dtheta_full(theta_s, w, y, k):
+        r = rates(theta_s, w, y, k)
+        d = jnp.zeros(n_ads)
+        for j, step in enumerate(mech.steps):
+            for idx, stoich in step["reactants"].items():
+                d = d.at[idx].add(-stoich * r[j])
+            for idx, stoich in step["products"].items():
+                d = d.at[idx].add(stoich * r[j])
+        return d
+
+    return rates, dtheta_full, states, q_rows, q_vac
+
+
+def _make_quasi_steady_step(parts, n_q, budget=None):
+    """One backward-Euler step with the quasi-steady species' ln w as unknowns.
+
+    Unknowns ``x = [theta_s, z]``, z = ln w (positive by construction, the
+    fragile 52 rule for a quantity that must stay positive). Rows: the
+    backward-Euler balance of every remaining adsorbate; for each quasi-steady
+    ADSORBATE its balance times dt (an extent, so the certificate reads in
+    coverage units); for the vacancy the site balance sum(theta_s) - 1. These
+    are exactly the parent's backward-Euler equations in the limit: the
+    parent's balance of X reads theta_X' - theta_X - dt f_X = 0 with both
+    coverages O(1/lambda), which leaves dt f_X(w) = 0, and its site balance
+    loses the vacancy. So the child is the limit of the parent's DISCRETE
+    step, not only of its ODE -- which is what the limit tests measure.
+
+    A clean surface is not on the manifold when the vacancy is quasi-steady
+    (the sum is zero, not one); backward Euler's first step fills it, the
+    discrete image of the instantaneous initial layer, and the certificate says
+    whether that solve converged.
+    """
+    rates, dtheta_full, states, q_rows, q_vac = parts
+    n_s = len(states)
+    q_species = sorted(q_rows, key=lambda a: q_rows[a])
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+
+    def algebraic(theta_s, theta_prev, w, y1, k, dt):
+        d = dtheta_full(theta_s, w, y1, k)
+        out = [None] * n_q
+        for a in q_species:
+            out[q_rows[a]] = dt * d[a]
+        if q_vac is not None:
+            # with the coverages held, the SUM of the balance rows under the
+            # site balance: 1 - sum(theta_prev) - dt sum(f_s) = 0
+            out[q_vac] = 1.0 - jnp.sum(theta_prev) - dt * jnp.sum(d[jnp.asarray(states)])
+        return jnp.stack(out)
+
+    def _step(theta_s, z, y1, k, dt):
+        w_prev = jnp.exp(z)
+        pred = theta_s + dt * dtheta_full(theta_s, w_prev, y1, k)[jnp.asarray(states)]
+        if q_vac is not None:
+            pred = jnp.clip(pred, 0.0, 1.0)
+            total = jnp.sum(pred)
+            pred = jnp.where(total > 0.0, pred / jnp.where(total > 0.0, total, 1.0),
+                             jnp.full(n_s, 1.0 / n_s))
+        else:
+            # The vacancy is a remainder here and every O*-type row's producer
+            # carries it: projected onto the simplex EDGE (the explicit
+            # predictor at k1 = 10^6.7 overfills the surface from clean) the
+            # producer is zero, w collapses to the floor and Newton leaves from
+            # there (certificate 1e59, measured 2026-09-29). The DAE's margin.
+            pred = _project_dae(pred)
+
+        def seed(w, _):
+            g = algebraic(pred, theta_s, w, y1, k, dt)
+            jac = jax.jacfwd(lambda v: algebraic(pred, theta_s, v, y1, k, dt))(w)
+            delta = jnp.linalg.solve(jac, g)
+            nxt = jnp.clip(w - delta, 0.1 * w, 1e3 * w)
+            return jnp.where(jnp.isfinite(nxt), nxt, w), None
+
+        w_guess, _ = jax.lax.scan(seed, w_prev, None, length=N_QSS_GUESS)
+        z_guess = jnp.log(jnp.maximum(w_guess, jnp.exp(LOG_VACANCY_FLOOR)))
+        guess = jnp.concatenate([pred, z_guess])
+
+        def residual(x):
+            th, zz = x[:n_s], x[n_s:]
+            w = jnp.exp(zz)
+            d = dtheta_full(th, w, y1, k)
+            balance = th - theta_s - dt * d[jnp.asarray(states)]
+            rows = [None] * n_q
+            for a in q_species:
+                rows[q_rows[a]] = dt * d[a]
+            if q_vac is not None:
+                rows[q_vac] = jnp.sum(th) - 1.0
+            return jnp.concatenate([balance, jnp.stack(rows)])
+
+        keep = _project if q_vac is not None else _project_dae
+
+        def project(x):
+            return jnp.concatenate([keep(x[:n_s]),
+                                    jnp.clip(x[n_s:], LOG_VACANCY_FLOOR, LOG_SCALED_CEIL)])
+
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
+
+            def projected(x, _):
+                return project(x - jnp.linalg.solve(jac(x), f(x))), None
+
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            return x
+
+        def tangent_solve(g, yv):
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(yv)), yv)
+
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        resnorm = jax.lax.stop_gradient(jnp.max(jnp.abs(residual(x))))
+        return x[:n_s], x[n_s:], resnorm
+
+    return _step
+
+
+def _compile_quasi_steady_integrator(mech, solver):
+    """`compile_integrator` for a mechanism with quasi-steady species.
+
+    Same returned API. The trajectory has every adsorbate's column, the
+    quasi-steady ones identically zero; `production` reads the rates on the
+    carried ln w, because a term through a vanished species has no value on
+    the coverages alone. Row 0 reads w at the floor: on a clean surface every
+    rate is zero, as it is in the parent.
+    """
+    parts = compile_quasi_steady_rhs(mech)
+    rates, _dtheta_full, states, _q_rows, _q_vac = parts
+    n_ads = len(mech.adsorbates)
+    n_q = len(mech.quasi_steady)
+    step_fn = _make_quasi_steady_step(parts, n_q, NEWTON_BUDGETS[solver])
+    idx = jnp.asarray(states)
+
+    @jax.jit
+    def integrate_full(k, y, dt, theta0):
+        th0 = theta0[idx]
+
+        def body(carry, y1):
+            theta_s, z, worst = carry
+            nxt, nz, res = step_fn(theta_s, z, y1, k, dt)
+            return (nxt, nz, jnp.maximum(worst, res)), (nxt, nz)
+
+        (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, jnp.zeros(n_q), 0.0), y[1:])
+        traj_s = jnp.vstack([th0[None, :], traj_s])
+        zs = jnp.vstack([jnp.full((1, n_q), LOG_VACANCY_FLOOR), zs])
+        traj = jnp.zeros((traj_s.shape[0], n_ads)).at[:, idx].set(traj_s)
+        return traj, traj_s, zs, worst
+
+    @jax.jit
+    def integrate(k, y, dt, theta0):
+        traj, _s, _z, worst = integrate_full(k, y, dt, theta0)
+        return traj, worst
+
+    def production(k, y, dt, theta0, species):
+        coeff = _production_coefficients(mech, species)
+
+        @jax.jit
+        def _run(k, y, dt, theta0):
+            _traj, traj_s, zs, _worst = integrate_full(k, y, dt, theta0)
+            r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z), y1, k))(traj_s, zs, y)
+            return r @ coeff
 
         return _run(k, y, dt, theta0)
 

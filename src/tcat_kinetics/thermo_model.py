@@ -398,6 +398,9 @@ def build(mech, runs, gas_parents, *,
     built on the fully-reversible specification rather than the irreversible
     one.
     """
+    from .mechanism import require_no_quasi_steady
+
+    require_no_quasi_steady(mech, "the joint thermodynamic model")
     _validate_parents(mech, gas_parents)
     # Equilibrated steps live here naturally: log10 K_e(T) is what
     # `log10_constants` computes from the fitted (dH_ads, dS_ads), so the step
