@@ -216,19 +216,54 @@ class JointThermoModel:
     anchor_site_area_m2: float = None
     #: For a mechanism with quasi-steady species (`mechanism.quasi_steady`):
     #: the PARENT-STRUCTURE mechanism (same steps, every elementary constant a
-    #: slot) that the thermochemistry is written on, the matrix taking its
-    #: log10 slot vector to the child's (each child constant is k / k_ref^p),
-    #: and the GAUGE -- the parameter pair per vanished species that the limit
-    #: made unmeasurable, held at the values the spec records. `mech` is the
-    #: child: it is what the integrator compiles. See `_build_quasi_steady`.
+    #: slot) and the matrix taking its log10 slot vector to the child's (each
+    #: child constant is k / k_ref^p). `mech` is the child: it is what the
+    #: integrator compiles. See `_build_quasi_steady`.
     structure: object = None
     qss_transform: np.ndarray = None
+    #: The child's parameters are ENERGY-LANDSCAPE coordinates (one pair per
+    #: transition state, one per remaining adsorbate), not barriers: `inner` is
+    #: the structure's barrier-coordinate model, `to_inner` the linear map from
+    #: this model's parameters to inner's, `psi_matrix` the map from inner's
+    #: parameters to the full landscape (Psi), `psi_select` which Psi
+    #: coordinates this model keeps, and `removed` the Psi directions the limits
+    #: took away (for the oblique warm start). `reference_adsorbate` is the most
+    #: abundant surface intermediate every surface energy is read against once
+    #: the free site has vanished.
+    inner: object = None
+    to_inner: np.ndarray = None
+    psi_matrix: np.ndarray = None
+    psi_select: np.ndarray = None
+    removed: np.ndarray = None
+    reference_adsorbate: str = None
+    #: Parameters held at a value rather than estimated. Empty for every model
+    #: this module builds today; kept so a caller's pins and a model's own
+    #: holds are one mechanism in `fit_joint`.
     held: dict = field(default_factory=dict)
 
     @property
     def n_free(self):
-        """Parameters the fit moves: all of them but the gauge."""
+        """Parameters the fit moves."""
         return self.n_params - len(self.held)
+
+    def to_structure(self, theta):
+        """This model's parameters in the STRUCTURE's barrier coordinates."""
+        theta = np.asarray(theta, dtype=float)
+        return theta if self.inner is None else self.to_inner @ theta
+
+    def from_structure(self, theta_structure):
+        """This model's parameters at the structure point ``theta_structure`` --
+        the EMBEDDING point, exact: the structure point is decomposed along this
+        model's coordinates plus the directions its limits removed (an oblique
+        projection; the child does not change along those), not by least squares,
+        which would move it off the limit's equivalence class."""
+        theta_structure = np.asarray(theta_structure, dtype=float)
+        if self.inner is None:
+            return theta_structure
+        psi = self.psi_matrix @ theta_structure
+        basis = np.hstack([self.psi_select, self.removed])
+        coords = np.linalg.solve(basis, psi)
+        return coords[:self.psi_select.shape[1]]
 
     @property
     def n_steps(self):
@@ -245,9 +280,16 @@ class JointThermoModel:
 
     @property
     def n_params(self):
+        if self.inner is not None:
+            return len(self.names)
         return 2 * self.n_steps + 2 * self.n_ads + 2 * self.n_q + 1
 
     def slices(self):
+        if self.inner is not None:
+            # landscape coordinates have no barrier blocks; only the scale slot
+            # (last) is shared with every other model
+            empty = slice(0, 0)
+            return empty, empty, empty, empty, len(self.names) - 1
         s, a, q = self.n_steps, self.n_ads, self.n_q
         return (slice(0, s), slice(s, 2 * s),
                 slice(2 * s, 2 * s + a), slice(2 * s + a, 2 * s + 2 * a),
@@ -291,6 +333,10 @@ class JointThermoModel:
         """
         import jax.numpy as jnp
 
+        if self.inner is not None:
+            theta_inner = jnp.asarray(self.to_inner) @ jnp.asarray(theta)
+            out = self.inner.log10_constants(theta_inner, temperature_K, gas_term, prefactor_log10)
+            return jnp.asarray(self.qss_transform) @ out
         ia, ie, ih, is_, _ = self.slices()
         smech = self.structure if self.structure is not None else self.mech
         rt_ln10 = self.mech.gas_constant * temperature_K * LN10
@@ -559,26 +605,36 @@ def build(mech, runs, gas_parents, *,
 
 
 def _build_quasi_steady(mech, runs, gas_parents, **kwargs) -> JointThermoModel:
-    """The joint model of a mechanism with quasi-steady species.
+    """The joint model of a mechanism with quasi-steady species, in ENERGY-LANDSCAPE
+    coordinates.
 
-    THE THERMODYNAMICS OF THE LIMIT. `vanish(X)` is the limit G_X -> +inf with
-    every transition state and every other species held fixed. A rate term
-    carrying theta_X^p has a barrier measured from X, so its constant grows as
-    exp(p dG_X / RT) while theta_X shrinks as exp(-dG_X / RT); the scaled
-    coverage w_X stays finite, and each child constant k / k_ref^p is a
-    difference of transition-state and species energies in which G_X cancels.
-    For the vacancy the same statement holds with the bare site's free
-    energy: the saturated surface is the bare site infinitely unstable against
-    every adsorbate, which is why every adsorption enthalpy (measured from the
-    site) moves along the limit while their DIFFERENCES do not.
+    THE LIMIT, KINETICALLY AND THERMODYNAMICALLY. `vanish(X)` takes X's coverage to
+    zero because its depletion outruns its generation. In a thermodynamically
+    consistent model that is not a statement about X's barriers alone: lowering a
+    transition state speeds its step both ways, so X's regeneration through the
+    same step speeds up with its depletion and the coverage does not move.
+    Depletion >> generation means X sits high relative to the transition states
+    around it. The reduced model never needs X's energy, exactly as a
+    Briggs-Haldane law never needs its intermediate's: what survives are the
+    transition states and the species that remain.
 
-    So the child's thermochemistry is the parent's, written on the parent's
-    step structure, with ONE pair per vanished species unmeasurable: that
-    species' own (dH_X, dS_X), or for the vacancy the reference term's
-    (prefactor, barrier) pair. The pair is the GAUGE; the spec records its
-    held values (`quasi_steady[].gauge`) and every quantity that does not move
-    along the limit is gauge-independent -- `tcat_reduce.readout` reports which
-    is which, and bounds the rest from the data.
+    THE COORDINATES. So the child is written on the landscape, Psi: per step its
+    transition state's (enthalpy, prefactor-or-entropy) measured from its
+    reactants' gas parents -- H_TS = Ea + sum of the reactant adsorbates' dH -- and
+    per adsorbate its (dH, dS) from its gas parent and a bare site. In Psi each
+    limit is ONE COORDINATE: vanish(X) for an adsorbate is X's own pair, which the
+    child does not contain; the saturated surface (X = `*`) takes the bare site's
+    energy away, and every surface energy is then read relative to the most
+    abundant surface intermediate R (`quasi_steady[].reference_adsorbate`): R's
+    pair is the coordinate the limit removes. No infinity, nothing held: the
+    child's parameters are TS energies and remaining adsorbate energies, and every
+    barrier measured from a state that still exists, every desorption barrier and
+    every reaction energy of a lumped step (vanished species cancelling) is a
+    linear function of them (`tcat_reduce.readout`).
+
+    The structure's barrier-coordinate model does the integration bookkeeping;
+    this one maps onto it linearly (`to_inner`) and onto the child's constants
+    exactly (`qss_transform`).
     """
     structure_doc = copy.deepcopy(mech.document)
     raw_entries = structure_doc["mechanism"].pop("quasi_steady")
@@ -586,61 +642,144 @@ def _build_quasi_steady(mech, runs, gas_parents, **kwargs) -> JointThermoModel:
 
     structure = _mech.from_document(structure_doc)
     inner = build(structure, runs, gas_parents, **kwargs)
-    held = {}
-    for entry in raw_entries:
-        gauge = entry.get("gauge")
-        if not gauge:
-            raise ValueError(
-                f"{mech.spec_id}: quasi-steady species {entry['species']!r} carries no `gauge`; "
-                "the joint model needs the held values of the pair the limit made unmeasurable")
-        unknown = sorted(set(gauge) - set(inner.names))
-        if unknown:
-            raise ValueError(f"{mech.spec_id}: gauge names {unknown} are not parameters of the "
-                             f"joint model ({list(inner.names)})")
-        held.update({k: float(v) for k, v in gauge.items()})
+    frame = landscape_frame(inner, raw_entries)
 
-    def slot_of(m, step, direction):
+    def slot_of(step, direction):
         return step["forward_index"] if direction == "forward" else step["reverse_index"]
 
-    n_child = mech.n_slots
-    transform = np.zeros((n_child, structure.n_slots))
+    transform = np.zeros((mech.n_slots, structure.n_slots))
     ref_slots = []
     for q in mech.quasi_steady:
         number, direction = q["reference"]
-        ref_slots.append((q["index"], slot_of(structure, structure.steps[number - 1], direction)))
+        ref_slots.append((q["index"], slot_of(structure.steps[number - 1], direction)))
     for child_step, struct_step in zip(mech.steps, structure.steps):
         for direction in ("forward", "reverse"):
-            j = slot_of(mech, child_step, direction)
+            j = slot_of(child_step, direction)
             if j is None:
                 continue
-            transform[j, slot_of(structure, struct_step, direction)] += 1.0
+            transform[j, slot_of(struct_step, direction)] += 1.0
             for index, ref in ref_slots:
                 transform[j, ref] -= _mech.species_power(struct_step, direction, index)
-    return dataclasses.replace(inner, mech=mech, structure=structure,
-                               qss_transform=transform, held=held)
+    return dataclasses.replace(
+        inner, mech=mech, structure=structure, qss_transform=transform,
+        names=frame["names"], lower=frame["lower"], upper=frame["upper"],
+        inner=inner, to_inner=frame["to_inner"], psi_matrix=frame["psi_matrix"],
+        psi_select=frame["psi_select"], removed=frame["removed"],
+        reference_adsorbate=frame["reference_adsorbate"])
 
 
-def gauge_names(model_names, document: dict, species: str) -> tuple[str, str]:
-    """The pair a joint `vanish(species)` makes unmeasurable, in model names.
+#: Default boxes for landscape coordinates. A transition state's enthalpy is
+#: measured from its reactants' gas parents, so it carries their adsorption
+#: enthalpies and can be well below zero; relative adsorbate energies can take
+#: either sign. Wide on purpose: a declared bound in the spec overrides by name.
+LANDSCAPE_BOUNDS = {"H_TS": (-600.0, 300.0), "logA_TS": (-15.0, 16.0),
+                    "S_TS": (-600.0, 100.0), "dH_rel": (-350.0, 350.0),
+                    "dS_rel": (-300.0, 300.0)}
 
-    An adsorbate: its own (dH, dS). The vacancy has none -- the adsorbate
-    enthalpies are measured FROM it -- so the gauge is the reference term's
-    forward (prefactor, barrier) pair, which the limit direction moves with a
-    unit coefficient. Either pair fixes the gauge completely."""
-    if species != "*":
-        return f"dH_{species}", f"dS_{species}"
+
+def landscape_frame(inner, entries) -> dict:
+    """The landscape coordinates of a structure model under a set of limits.
+
+    ``entries`` are `mechanism.quasi_steady` declarations. Returns names, bounds,
+    `psi_matrix` (inner parameters -> Psi), `psi_select` (the child's
+    coordinates as columns of Psi) and `removed` (one column per removed
+    direction, in Psi), and `to_inner` (child -> inner parameters)."""
+    ia, ie, ih, is_, iscale = inner.slices()
+    n = len(inner.names)
+    structure = inner.mech
+    kinetic = inner.kinetic_positions or tuple(range(len(structure.steps)))
+    tst = inner.parameterisation == "tst-detailed-balance"
+    ln10_r = LN10 * structure.gas_constant
+    ads = list(structure.adsorbates)
+    psi_matrix = np.eye(n)
+    psi_names = list(inner.names)
+    sites = []
+    for s_pos, pos in enumerate(kinetic):
+        step = structure.steps[pos]
+        number = step["step_number"]
+        for a, nu in step["reactants"].items():
+            psi_matrix[ie.start + s_pos, ih.start + a] += nu
+            psi_matrix[ia.start + s_pos, is_.start + a] += nu if tst else nu / ln10_r
+        psi_names[ie.start + s_pos] = f"H_TS{number}"
+        psi_names[ia.start + s_pos] = f"S_TS{number}" if tst else f"logA_TS{number}"
+        sites.append(sum(step["reactants"].values()) + step["sites_left"])
+
+    vanished = [e["species"] for e in entries]
+    reference = None
+    for e in entries:
+        if e["species"] == "*":
+            reference = e.get("reference_adsorbate")
+            if reference not in ads or reference in vanished:
+                raise ValueError(
+                    "the saturated-surface limit in a joint model reads every surface energy "
+                    "against the most abundant surface intermediate; its quasi_steady entry needs "
+                    f"`reference_adsorbate` naming a remaining adsorbate (got {reference!r})")
+    dropped = set()
+    removed = []
+    for e in entries:
+        x = e["species"]
+        if x == "*":
+            continue
+        a = ads.index(x)
+        dropped |= {ih.start + a, is_.start + a}
+        for block in (ih, is_):
+            v = np.zeros(n); v[block.start + a] = 1.0; removed.append(v)
+    if reference is not None:
+        r = ads.index(reference)
+        dropped |= {ih.start + r, is_.start + r}
+        # the bare site's energy up by one unit: every surface state down by its
+        # number of sites (a transition state occupies its reactant side's)
+        vh, vs = np.zeros(n), np.zeros(n)
+        for s_pos in range(len(kinetic)):
+            vh[ie.start + s_pos] = -sites[s_pos]
+            vs[ia.start + s_pos] = -sites[s_pos] * (1.0 if tst else 1.0 / ln10_r)
+        for a in range(len(ads)):
+            vh[ih.start + a] = -1.0
+            vs[is_.start + a] = -1.0
+        removed += [vh, vs]
+    keep = [j for j in range(n) if j not in dropped]
+    names = []
+    lower, upper = [], []
+    for j in keep:
+        name = psi_names[j]
+        if reference is not None and (ih.start <= j < ih.stop or is_.start <= j < is_.stop):
+            a = ads[(j - ih.start) if j < ih.stop else (j - is_.start)]
+            kind = "dH" if j < ih.stop else "dS"
+            name = f"{kind}_{a}-{reference}"
+            lo, hi = LANDSCAPE_BOUNDS[f"{kind}_rel"]
+        elif name.startswith("H_TS"):
+            lo, hi = LANDSCAPE_BOUNDS["H_TS"]
+        elif name.startswith("logA_TS"):
+            lo, hi = LANDSCAPE_BOUNDS["logA_TS"]
+        elif name.startswith("S_TS"):
+            lo, hi = LANDSCAPE_BOUNDS["S_TS"]
+        else:
+            lo, hi = float(inner.lower[j]), float(inner.upper[j])
+        names.append(name)
+        lower.append(lo); upper.append(hi)
+    select = np.zeros((n, len(keep)))
+    for col, j in enumerate(keep):
+        select[j, col] = 1.0
+    removed = np.column_stack(removed) if removed else np.zeros((n, 0))
+    to_inner = np.linalg.solve(psi_matrix, select)
+    return {"names": tuple(names), "lower": np.asarray(lower), "upper": np.asarray(upper),
+            "psi_matrix": psi_matrix, "psi_select": select, "removed": removed,
+            "to_inner": to_inner, "reference_adsorbate": reference, "psi_names": psi_names}
+
+
+def landscape_names(document: dict) -> tuple[tuple[str, ...], dict[str, tuple[float, float]]]:
+    """A joint quasi-steady specification's parameter names and default boxes,
+    without data: what `tcat-reduce` writes into the child's `free_parameters`."""
     from . import mechanism as _mech
 
     doc = copy.deepcopy(document)
-    doc["mechanism"].pop("quasi_steady", None)
-    mech = _mech.from_document(doc)
-    for step in mech.steps:
-        if step["forward_index"] is not None and step["rate_sites"] == 1:
-            name = mech.constant_names[step["forward_index"]]
-            for pre, bar in (("log10A", "Ea"), ("dSact", "dHact")):
-                if f"{pre}_{name}" in model_names:
-                    return f"{pre}_{name}", f"{bar}_{name}"
-    raise ValueError("no single-site forward term carries a free (prefactor, barrier) pair")
+    entries = doc["mechanism"].pop("quasi_steady", [])
+    structure = _mech.from_document(doc)
+    block = doc["thermodynamics"]
+    inner = build(structure, (), block["gas_parents"], parameterisation=block["parameterisation"])
+    frame = landscape_frame(inner, entries)
+    return frame["names"], {n: (float(lo), float(hi))
+                            for n, lo, hi in zip(frame["names"], frame["lower"], frame["upper"])}
 
 
 def at_observed(run, rate):
