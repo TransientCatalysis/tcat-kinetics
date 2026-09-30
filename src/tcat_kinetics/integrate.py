@@ -773,7 +773,15 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
         (_, worst), traj = jax.lax.scan(body, (theta0, 0.0), y[1:])
         return jnp.vstack([theta0[None, :], traj]), worst
 
+    # ONE compiled program per observed species. Until 2026-09-29 this built a
+    # fresh `jax.jit` on every call, so every residual evaluation re-traced and
+    # re-compiled the whole integration: 137 XLA compiles and 17.5 of 46 s of a
+    # short per-temperature fit (profiled). Same computation, compiled once.
+    _compiled = {}
+
     def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
         if species not in gas_index:
             raise ValueError(f"{species!r} is not a gas species of this mechanism "
                              f"{list(mech.gas)}")
@@ -798,6 +806,7 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
             r = jax.vmap(at)(traj, y)
             return r @ coeff
 
+        _compiled[species] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
@@ -857,7 +866,15 @@ def _compile_dae_integrator(mech, solver):
         traj, _extents, worst = integrate_full(k, y, dt, theta0)
         return traj, worst
 
+    # ONE compiled program per observed species. Until 2026-09-29 this built a
+    # fresh `jax.jit` on every call, so every residual evaluation re-traced and
+    # re-compiled the whole integration: 137 XLA compiles and 17.5 of 46 s of a
+    # short per-temperature fit (profiled). Same computation, compiled once.
+    _compiled = {}
+
     def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
         coeff = _production_coefficients(mech, species)
 
         @jax.jit
@@ -871,6 +888,7 @@ def _compile_dae_integrator(mech, solver):
             r_all = jnp.concatenate([r_kin, extents / dt], axis=1)[:, order]
             return r_all @ coeff
 
+        _compiled[species] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
@@ -1155,7 +1173,15 @@ def _compile_quasi_steady_integrator(mech, solver):
         traj, _s, _z, worst = integrate_full(k, y, dt, theta0)
         return traj, worst
 
+    # ONE compiled program per observed species. Until 2026-09-29 this built a
+    # fresh `jax.jit` on every call, so every residual evaluation re-traced and
+    # re-compiled the whole integration: 137 XLA compiles and 17.5 of 46 s of a
+    # short per-temperature fit (profiled). Same computation, compiled once.
+    _compiled = {}
+
     def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
         coeff = _production_coefficients(mech, species)
 
         @jax.jit
@@ -1168,6 +1194,7 @@ def _compile_quasi_steady_integrator(mech, solver):
                 r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z), y1, k))(traj_s, zs, y)
             return r @ coeff
 
+        _compiled[species] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
