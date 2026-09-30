@@ -751,14 +751,46 @@ def landscape_frame(inner, entries) -> dict:
     for col, j in enumerate(keep):
         select[j, col] = 1.0
     removed = np.column_stack(removed) if removed else np.zeros((n, 0))
+    # THE CHILD'S COORDINATES ARE FUNCTIONALS OF PSI THAT THE LIMITS LEAVE FIXED:
+    # the rows of the dual basis of [select, removed]. A step whose own
+    # activation parameters (the inner coordinates ia/ie: dS#/dH#, or log10A/Ea)
+    # are ALSO fixed by every removed direction -- no reactant vanished and, on
+    # a saturated surface, no free site consumed -- keeps them as its child
+    # coordinates instead of its transition-state pair. The rule (PI,
+    # 2026-09-30): bounds on the original parameters survive onto the reduced
+    # ones. A child coordinate that IS an original parameter then carries that
+    # parameter's bound exactly, where its transition-state pair would carry only
+    # the interval hull of a sum of bounded terms -- a box LOOSER than the set the
+    # parent admits. Measured before this: the CO2* child reached dS#_k3 = +21.7
+    # J/(mol K) and dH#_k4 = -10.2 kJ/mol, both quantities the limit never moves,
+    # both outside the transition-state bounds (dS# <= 0, dH# >= 0).
+    dual = np.linalg.inv(np.hstack([select, removed]))[:len(keep)]
+    inner_rows = np.linalg.inv(psi_matrix)
+    for s_pos in range(len(kinetic)):
+        for block in (ie, ia):
+            j = block.start + s_pos
+            if j not in keep:
+                continue
+            row = inner_rows[j]
+            if removed.shape[1] and np.max(np.abs(row @ removed)) > 1e-12:
+                continue                     # moved by a limit: its transition state it is
+            col = keep.index(j)
+            dual[col] = row
+            names[col] = inner.names[j]
+    # the basis the functionals are dual to, with the removed directions unchanged
+    frame_map = np.vstack([dual, np.linalg.pinv(removed)]) if removed.shape[1] else dual
+    select = np.linalg.inv(frame_map)[:, :len(keep)]
     to_inner = np.linalg.solve(psi_matrix, select)
-    # The box of each landscape coordinate is the IMAGE of the barrier box under
-    # the (linear) map to it, as the per-temperature rewrites bound a scaled
+    # The box of each coordinate is the IMAGE of the parent's box under the
+    # (linear) map to it, as the per-temperature rewrites bound a scaled
     # constant: every point the parent's box admits has its coordinates inside.
-    # A fixed default box was tried first and was wrong by 21 decades: read
-    # against the most abundant intermediate, S4's transition-state prefactor sat
-    # near 10^37, and clipping it made the child inadmissible (2026-09-29).
-    to_child = np.linalg.solve(np.hstack([select, removed]), psi_matrix)[:len(keep)]
+    # For a coordinate that is an original parameter that image IS its bound;
+    # only a coordinate mixing in a vanished species' energy gets an interval
+    # hull. A fixed default box was tried first and was wrong by 21 decades:
+    # read against the most abundant intermediate, S4's transition-state
+    # prefactor sat near 10^37, and clipping it made the child inadmissible
+    # (2026-09-29).
+    to_child = dual @ psi_matrix
     lo_in, hi_in = np.asarray(inner.lower, dtype=float), np.asarray(inner.upper, dtype=float)
     lower = (np.where(to_child > 0, to_child * lo_in, to_child * hi_in)).sum(axis=1)
     upper = (np.where(to_child > 0, to_child * hi_in, to_child * lo_in)).sum(axis=1)
