@@ -387,12 +387,16 @@ def species_power(step: dict, direction: str, species_index) -> int:
 def _check_quasi_steady(quasi_steady, steps, adsorbates) -> None:
     """The limit is taken on MASS-ACTION terms only, and each reference must be
     able to carry its species' scale. Refused by name rather than integrated
-    wrongly: a denominator, a lumped exponent, an equilibrated or closed step
-    beside a quasi-steady species each change what the scaling means, and none
-    is needed for the case that motivated this (CO oxidation, 2026-09-29)."""
+    wrongly: a denominator, a lumped exponent or an equilibrated step beside a
+    quasi-steady species each change what the scaling means. A thermodynamic-
+    closure step is allowed (2026-09-30): its derived reverse scales like any term
+    because the species cancels around the closure cycle, so `thermo.closure_map`
+    on the child derives it in the child's units."""
     for step in steps:
+        c = step["constraint"]
+        closure = c is not None and c["kind"] == "thermodynamic_closure" and not c.get("equilibrated")
         if (step["denominator"] is not None or step["rate_sites"] != step["sites_left"]
-                or step["constraint"] is not None):
+                or (c is not None and not closure)):
             raise ValueError(
                 f"step {step['step_number']} ({step['name']!r}) carries a rate law or a "
                 f"constraint; a quasi-steady species ({[q['species'] for q in quasi_steady]}) "

@@ -385,9 +385,21 @@ def closure_map(mech, temperature_K: float, *,
             selector[step["equilibrium_index"]] = 1.0
         elif (step["reversible"] and step["reverse_index"] is not None
               and step["reverse_index"] < n_free):
+            # A species limit's REFERENCE term has no constant: it is the unit of
+            # the scaled coverage, log10 = 0 in the child's units. The scaled
+            # constants satisfy the same equations with the vanished species' free
+            # energy shifted by RT ln(lambda), which cancels around the cycle, so
+            # closure holds in the child's units unchanged (tcat-reduce vanish).
+            selector = np.zeros(n_free)
+            if step["forward_index"] is not None:
+                selector[step["forward_index"]] = 1.0
+            selector[step["reverse_index"]] = -1.0
+        elif (step["reversible"] and step["forward_index"] is not None and step["forward_index"] < n_free
+              and step["reverse_index"] is None and getattr(mech, "quasi_steady", None)
+              and not (step.get("constraint") and step["constraint"]["kind"] == "thermodynamic_closure")):
+            # the same, with the REVERSE term as the unit
             selector = np.zeros(n_free)
             selector[step["forward_index"]] = 1.0
-            selector[step["reverse_index"]] = -1.0
         else:
             continue  # a derived slot is an output here, not an equation
         gas_stoich, delta_nu = _step_gas_terms(step)
@@ -433,9 +445,14 @@ def closure_map(mech, temperature_K: float, *,
         # log10 k_rev_j = log10 k_fwd_j - log10 K_x,j
         coeff = row @ a_pinv                       # (n_eq,)
         w = np.zeros(n_free)
+        equilibrated = bool(step["constraint"].get("equilibrated"))
         if step["forward_index"] is not None:
             # log10 k_rev = log10 k_fwd - log10 K: the forward term
             w[step["forward_index"]] = 1.0
+            sign = 1.0
+        elif not equilibrated:
+            # the forward is a species limit's UNIT reference: log10 k_fwd = 0 in
+            # the child's units, so log10 k_rev = -log10 K
             sign = 1.0
         else:
             # a closure-equilibrated step: the derived slot IS log10 K
@@ -467,7 +484,7 @@ def closure_map(mech, temperature_K: float, *,
         # suffix keeps a derived constant from ever being mistaken for a fitted
         # one in a report); read the name off the slot rather than re-deriving
         # it here, so the two can never disagree.
-        slot = step["equilibrium_index"] if step["forward_index"] is None else step["reverse_index"]
+        slot = step["equilibrium_index"] if (step["forward_index"] is None and equilibrated) else step["reverse_index"]
         derived_names.append(mech.derived_names[slot - n_free])
         weights.append(w)
         offsets.append(constant)
