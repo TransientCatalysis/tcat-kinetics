@@ -245,6 +245,15 @@ class JointThermoModel:
     #: reduction's evidence and scoring, and the designer must integrate one
     #: model the same way, or they compare two computations.
     solver: str = None
+    #: Linear inequality constraints on the parameters, ``constraint_A @ theta >=
+    #: constraint_b`` (None: none). Today one row per kinetic step when the spec asks
+    #: for non-negative REVERSE barriers: the forward barrier minus the step's reaction
+    #: enthalpy, at the most restrictive run temperature. On a reduced model a row is
+    #: kept -- mapped into the child's coordinates -- exactly where the limit's removed
+    #: directions leave it unchanged, the rule bounds follow (2026-09-30).
+    constraint_A: np.ndarray = None
+    constraint_b: np.ndarray = None
+    constraint_names: tuple = ()
 
     def integrator(self):
         """`integrate.compile_integrator` for this model's mechanism and solver."""
@@ -440,7 +449,8 @@ def build_from_spec(mech, runs, *, solver=None) -> JointThermoModel:
                   parameterisation=parameterisation,
                   pressure_Pa=pressure,
                   site_area_m2=float(block.get("site_area_m2",
-                                               thermo.SITE_AREA_M2)))
+                                               thermo.SITE_AREA_M2)),
+                  reverse_barriers=block.get("reverse_barriers", "unconstrained"))
     declared = {p["name"]: p.get("bounds")
                 for p in mech.document.get("free_parameters", [])}
     lower, upper = model.lower.copy(), model.upper.copy()
@@ -454,7 +464,8 @@ def build_from_spec(mech, runs, *, solver=None) -> JointThermoModel:
 def build(mech, runs, gas_parents, *,
           parameterisation="arrhenius-detailed-balance",
           pressure_Pa=thermo.AMBIENT_PRESSURE_PA,
-          site_area_m2=thermo.SITE_AREA_M2) -> JointThermoModel:
+          site_area_m2=thermo.SITE_AREA_M2,
+          reverse_barriers="unconstrained") -> JointThermoModel:
     """Assemble the joint model for one mechanism over one campaign.
 
     Requires every step reversible with a fitted or derived slot -- detailed
@@ -464,7 +475,8 @@ def build(mech, runs, gas_parents, *,
     """
     if mech.quasi_steady:
         return _build_quasi_steady(mech, runs, gas_parents, parameterisation=parameterisation,
-                                   pressure_Pa=pressure_Pa, site_area_m2=site_area_m2)
+                                   pressure_Pa=pressure_Pa, site_area_m2=site_area_m2,
+                                   reverse_barriers=reverse_barriers)
     _validate_parents(mech, gas_parents)
     # Equilibrated steps live here naturally: log10 K_e(T) is what
     # `log10_constants` computes from the fitted (dH_ads, dS_ads), so the step
@@ -592,7 +604,32 @@ def build(mech, runs, gas_parents, *,
         prefactor = None
         anchor_species = ()
 
+    constraint_A, constraint_b, constraint_names = None, None, ()
+    if reverse_barriers not in ("unconstrained", "non-negative"):
+        raise ValueError(f"reverse_barriers must be 'unconstrained' or 'non-negative', got {reverse_barriers!r}")
+    if reverse_barriers == "non-negative" and runs:
+        # reverse barrier = forward barrier - reaction enthalpy, where the reaction
+        # enthalpy is the adsorbate stoichiometry times the fitted dH plus the gas
+        # term the adsorbates' parents bring in (H = G + T S, per run temperature)
+        n_par = len(names)
+        rows, rhs, labels = [], [], []
+        for s_pos, pos in enumerate(kinetic_positions):
+            step = mech.steps[pos]
+            if step["denominator"] is not None or step["rate_sites"] != step["sites_left"]:
+                continue                      # a lumped rate law is not an elementary barrier
+            row = np.zeros(n_par)
+            row[n_steps + s_pos] = 1.0        # the forward barrier (dH# or Ea)
+            row[2 * n_steps:2 * n_steps + n_ads] -= ads_rows[pos]
+            gas_h = [float(effective_gas[pos] @ np.array(
+                [(thermo.gas_gibbs(g, run.temperature_K)
+                  + run.temperature_K * thermo.entropy(g, run.temperature_K)) / 1000.0 for g in mech.gas]))
+                for run in runs]
+            rows.append(row); rhs.append(max(gas_h)); labels.append(f"reverse barrier ({step['name']})")
+        if rows:
+            constraint_A, constraint_b, constraint_names = np.vstack(rows), np.asarray(rhs), tuple(labels)
+
     return JointThermoModel(
+        constraint_A=constraint_A, constraint_b=constraint_b, constraint_names=constraint_names,
         mech=mech, runs=tuple(runs), gas_parents=dict(gas_parents),
         names=tuple(names), lower=lower, upper=upper,
         ads_stoich=np.vstack(ads_rows), gas_terms=gas_terms,
@@ -670,8 +707,19 @@ def _build_quasi_steady(mech, runs, gas_parents, **kwargs) -> JointThermoModel:
             transform[j, slot_of(struct_step, direction)] += 1.0
             for index, ref in ref_slots:
                 transform[j, ref] -= _mech.species_power(struct_step, direction, index)
+    constraint_A, constraint_b, constraint_names = None, None, ()
+    if inner.constraint_A is not None:
+        removed_inner = np.linalg.solve(frame["psi_matrix"], frame["removed"]) \
+            if frame["removed"].shape[1] else np.zeros((len(inner.names), 0))
+        keep = [i for i, row in enumerate(inner.constraint_A)
+                if not removed_inner.shape[1] or np.max(np.abs(row @ removed_inner)) < 1e-10]
+        if keep:
+            constraint_A = inner.constraint_A[keep] @ frame["to_inner"]
+            constraint_b = inner.constraint_b[keep]
+            constraint_names = tuple(inner.constraint_names[i] for i in keep)
     return dataclasses.replace(
         inner, mech=mech, structure=structure, qss_transform=transform,
+        constraint_A=constraint_A, constraint_b=constraint_b, constraint_names=constraint_names,
         names=frame["names"], lower=frame["lower"], upper=frame["upper"],
         inner=inner, to_inner=frame["to_inner"], psi_matrix=frame["psi_matrix"],
         psi_select=frame["psi_select"], removed=frame["removed"],
