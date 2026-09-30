@@ -669,15 +669,6 @@ def _build_quasi_steady(mech, runs, gas_parents, **kwargs) -> JointThermoModel:
         reference_adsorbate=frame["reference_adsorbate"])
 
 
-#: Default boxes for landscape coordinates. A transition state's enthalpy is
-#: measured from its reactants' gas parents, so it carries their adsorption
-#: enthalpies and can be well below zero; relative adsorbate energies can take
-#: either sign. Wide on purpose: a declared bound in the spec overrides by name.
-LANDSCAPE_BOUNDS = {"H_TS": (-600.0, 300.0), "logA_TS": (-15.0, 16.0),
-                    "S_TS": (-600.0, 100.0), "dH_rel": (-350.0, 350.0),
-                    "dS_rel": (-300.0, 300.0)}
-
-
 def landscape_frame(inner, entries) -> dict:
     """The landscape coordinates of a structure model under a set of limits.
 
@@ -740,29 +731,28 @@ def landscape_frame(inner, entries) -> dict:
         removed += [vh, vs]
     keep = [j for j in range(n) if j not in dropped]
     names = []
-    lower, upper = [], []
     for j in keep:
         name = psi_names[j]
         if reference is not None and (ih.start <= j < ih.stop or is_.start <= j < is_.stop):
             a = ads[(j - ih.start) if j < ih.stop else (j - is_.start)]
             kind = "dH" if j < ih.stop else "dS"
             name = f"{kind}_{a}-{reference}"
-            lo, hi = LANDSCAPE_BOUNDS[f"{kind}_rel"]
-        elif name.startswith("H_TS"):
-            lo, hi = LANDSCAPE_BOUNDS["H_TS"]
-        elif name.startswith("logA_TS"):
-            lo, hi = LANDSCAPE_BOUNDS["logA_TS"]
-        elif name.startswith("S_TS"):
-            lo, hi = LANDSCAPE_BOUNDS["S_TS"]
-        else:
-            lo, hi = float(inner.lower[j]), float(inner.upper[j])
         names.append(name)
-        lower.append(lo); upper.append(hi)
     select = np.zeros((n, len(keep)))
     for col, j in enumerate(keep):
         select[j, col] = 1.0
     removed = np.column_stack(removed) if removed else np.zeros((n, 0))
     to_inner = np.linalg.solve(psi_matrix, select)
+    # The box of each landscape coordinate is the IMAGE of the barrier box under
+    # the (linear) map to it, as the per-temperature rewrites bound a scaled
+    # constant: every point the parent's box admits has its coordinates inside.
+    # A fixed default box was tried first and was wrong by 21 decades: read
+    # against the most abundant intermediate, S4's transition-state prefactor sat
+    # near 10^37, and clipping it made the child inadmissible (2026-09-29).
+    to_child = np.linalg.solve(np.hstack([select, removed]), psi_matrix)[:len(keep)]
+    lo_in, hi_in = np.asarray(inner.lower, dtype=float), np.asarray(inner.upper, dtype=float)
+    lower = (np.where(to_child > 0, to_child * lo_in, to_child * hi_in)).sum(axis=1)
+    upper = (np.where(to_child > 0, to_child * hi_in, to_child * lo_in)).sum(axis=1)
     return {"names": tuple(names), "lower": np.asarray(lower), "upper": np.asarray(upper),
             "psi_matrix": psi_matrix, "psi_select": select, "removed": removed,
             "to_inner": to_inner, "reference_adsorbate": reference, "psi_names": psi_names}
