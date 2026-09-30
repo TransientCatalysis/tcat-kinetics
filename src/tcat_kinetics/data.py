@@ -426,6 +426,52 @@ def applied_correction_refs(document: dict) -> set[str]:
     }
 
 
+#: Seconds of the pre-pulse feed simulated, not scored, before the first pulse
+#: of a windowed run: the surface starts clean at the window's first row and
+#: relaxes to its pre-pulse state (adsorption under the O2 feed is complete in
+#: well under a second at every B29 temperature). A constant of the window,
+#: hashed through the tool's `pulses` parameter.
+PULSE_BUFFER_S = 5.0
+
+
+def pulse_edges(run, gas, species="CO"):
+    """Times of the rising edges of one gas channel of a run's forcing
+    (threshold at the midpoint of its range)."""
+    col = np.asarray(run.y)[:, list(gas).index(species)]
+    high = col > 0.5 * (col.min() + col.max())
+    rise = np.flatnonzero(np.diff(high.astype(int)) > 0) + 1
+    return np.asarray(run.grid_t)[rise]
+
+
+def window_pulses(run, gas, n_pulses, *, species="CO", buffer_s=PULSE_BUFFER_S):
+    """The run cut to its first `n_pulses` pulses, dead time discarded.
+
+    Scored stamps run from the first rising edge of `species` to the next
+    rising edge after the last pulse kept (so the last pulse's relaxation is
+    in the window), or to the end of the record. The integrator starts
+    `buffer_s` before the first edge from a clean surface; the steady dead time
+    before that is neither integrated nor scored, since it carries no
+    information about the constants (the CO2 signal is flat there) and scoring
+    it only inflates the sample count. Measured 2026-09-29 on B29 at 186 C:
+    nine pulses keep every constant of the reduced five-constant model
+    identifiable at about half the cost of the full record (LESSONS 59).
+    """
+    edges = pulse_edges(run, gas, species)
+    if len(edges) == 0:
+        raise ValueError(f"{run.label}: no rising edge of {species} in the forcing; nothing to window")
+    t_first = float(edges[0])
+    t_end = float(edges[n_pulses]) if len(edges) > n_pulses else float(run.grid_t[-1])
+    grid = (run.grid_t >= t_first - buffer_s - 1e-9) & (run.grid_t <= t_end + 1e-9)
+    observed_t = np.asarray(run.grid_t if run.observed_t is None else run.observed_t)
+    stamps = (observed_t >= t_first - 1e-9) & (observed_t <= t_end + 1e-9)
+    import dataclasses
+
+    return dataclasses.replace(
+        run, label=run.label, y=np.asarray(run.y)[grid], grid_t=np.asarray(run.grid_t)[grid],
+        observed=np.asarray(run.observed)[stamps], observed_t=observed_t[stamps],
+        censored=None if run.censored is None else np.asarray(run.censored)[stamps])
+
+
 def run_from(mech, document, table, dt, observed_species="CO2"):
     """Resample one dataset's channels onto the integrator's uniform grid.
 

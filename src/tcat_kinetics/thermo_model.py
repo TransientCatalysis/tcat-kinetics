@@ -240,6 +240,15 @@ class JointThermoModel:
     #: this module builds today; kept so a caller's pins and a model's own
     #: holds are one mechanism in `fit_joint`.
     held: dict = field(default_factory=dict)
+    #: The marching solver every consumer integrates THIS model with (None =
+    #: `integrate.DEFAULT_SOLVER`). On the model because the fitter, the
+    #: reduction's evidence and scoring, and the designer must integrate one
+    #: model the same way, or they compare two computations.
+    solver: str = None
+
+    def integrator(self):
+        """`integrate.compile_integrator` for this model's mechanism and solver."""
+        return _int.compile_integrator(self.mech, self.solver or _int.DEFAULT_SOLVER)
 
     @property
     def n_free(self):
@@ -405,7 +414,7 @@ def spec_thermodynamics(mech) -> dict | None:
     return block
 
 
-def build_from_spec(mech, runs) -> JointThermoModel:
+def build_from_spec(mech, runs, *, solver=None) -> JointThermoModel:
     """A JointThermoModel whose parents, pressure and BOUNDS come from the spec.
 
     Declared free_parameters override the defaults by name (log10A_k1, Ea_k1,
@@ -439,7 +448,7 @@ def build_from_spec(mech, runs) -> JointThermoModel:
         bounds = declared.get(name)
         if bounds:
             lower[j], upper[j] = float(bounds[0]), float(bounds[1])
-    return dataclasses.replace(model, lower=lower, upper=upper)
+    return dataclasses.replace(model, lower=lower, upper=upper, solver=solver)
 
 
 def build(mech, runs, gas_parents, *,

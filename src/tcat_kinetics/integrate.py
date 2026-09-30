@@ -472,6 +472,71 @@ NEWTON_BUDGETS = {
     "backward-euler-damped-20x20": (20, 20),
 }
 
+#: ALTERNATIVE gradientless solvers (PI, 2026-09-29; measured in LESSONS 59).
+#: Each is a different computation under its own hashed name; the default
+#: stays backward Euler until the PI moves it.
+#:
+#: `sdirk2-damped-20x20`: Alexander's two-stage SDIRK (L-stable, stiffly
+#: accurate, second order), each stage the backward-Euler step's own Newton
+#: solve with a 20 + 20 budget, so the equilibrated-free algebraic paths
+#: (lumped, quasi-steady) carry over unchanged. Against an error-controlled
+#: reference on B29's measured forcing it is off by 0.08 residual sigma at the
+#: data grid where backward Euler is off by 0.91.
+#:
+#: `kvaerno3-diffrax-rtol1e-3`: diffrax's Kvaerno3 (L-stable ESDIRK with an
+#: embedded error estimate) under a PID controller at rtol 1e-3, forward-mode
+#: derivatives. 0.07 sigma, backward Euler's residual cost, a 2.6x faster
+#: Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
+#: ODEs, and an equilibrated extent or a scaled coverage is an algebraic unknown.
+SDIRK2_SOLVER = "sdirk2-damped-20x20"
+KVAERNO3_SOLVER = "kvaerno3-diffrax-rtol1e-3"
+KVAERNO3_RTOL = 1e-3
+SDIRK2_GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
+MARCHING_SOLVERS = tuple(NEWTON_BUDGETS) + (SDIRK2_SOLVER, KVAERNO3_SOLVER)
+
+
+def _budget(solver):
+    if solver in NEWTON_BUDGETS:
+        return NEWTON_BUDGETS[solver]
+    if solver == SDIRK2_SOLVER:
+        return (20, 20)
+    raise ValueError(f"unknown gradientless solver {solver!r}; expected one of {list(MARCHING_SOLVERS)}")
+
+
+def _scan_sdirk2(call, state0, aux0, y, k, dt):
+    """March a stage solver `call(state, aux, y, k, c) -> (state, aux, res)` --
+    the root of x - state - c f(x) -- as Alexander's SDIRK2.
+
+    Stage 1 solves at t + gamma h; stage 2 starts from
+    a2 = y_n + ((1 - gamma)/gamma)(Y1 - y_n), which is y_n + (1 - gamma) h f(Y1)
+    written through the stage identity so the stiff rate is never evaluated
+    explicitly (TR-BDF2's trapezoid stage does evaluate it, from the old state,
+    and on a non-equilibrated surface that sent its stage to an unphysical root:
+    ~12 sigma, LESSONS 59). The FIRST step is a backward-Euler step: from a clean
+    surface stage 2's starting point extrapolates outside the simplex. The forcing
+    at t + gamma h is the linear interpolant of the grid samples."""
+    g = SDIRK2_GAMMA
+    extra = (1.0 - g) / g
+
+    def body(carry, pair):
+        state, aux, worst, first = carry
+        y0, y1 = pair
+
+        def be(_):
+            return call(state, aux, y1, k, dt)
+
+        def two(_):
+            s1, a1, r1 = call(state, aux, y0 + g * (y1 - y0), k, g * dt)
+            s2, a2, r2 = call(state + extra * (s1 - state), a1, y1, k, g * dt)
+            return s2, a2, jnp.maximum(r1, r2)
+
+        nxt, naux, res = jax.lax.cond(first, be, two, None)
+        return (nxt, naux, jnp.maximum(worst, res), False), (nxt, naux)
+
+    (_, _, worst, _), (states, auxes) = jax.lax.scan(
+        body, (state0, aux0, 0.0, True), (y[:-1], y[1:]))
+    return states, auxes, worst
+
 #: The AXIAL bed's budget, pinned to what its own solver name denotes.
 #:
 #: `axial.py` calls `_make_step` for its node-local surface solve, and until
@@ -744,6 +809,8 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     property of the mechanism, hashed through its specification. For a
     mechanism without such steps this function is what it was, bit for bit.
     """
+    if solver == KVAERNO3_SOLVER:
+        return _compile_kvaerno3_integrator(mech)
     if mech.quasi_steady:
         return _compile_quasi_steady_integrator(mech, solver)
     lumped = any(s["rate_sites"] < 0 for s in mech.steps)
@@ -753,25 +820,40 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
             "cleared-denominator DAE that combines them is a named follow-up. Lump "
             "after the last equilibration, or equilibrate before the lump.")
     if mech.equilibrated_steps:
+        if solver == SDIRK2_SOLVER:
+            raise ValueError(
+                f"{mech.spec_id} has equilibrated steps; {SDIRK2_SOLVER} does not implement the "
+                "DAE path yet (its extents are stage-scaled and production reads them as rates). "
+                f"Use {DEFAULT_SOLVER}.")
         return _compile_dae_integrator(mech, solver)
     if lumped:
         dtheta_dt, rates, dtheta_dt_at = compile_rational_rhs(mech)
         step_fn = _make_rational_step(dtheta_dt, dtheta_dt_at, len(mech.adsorbates),
-                                      NEWTON_BUDGETS[solver])
+                                      _budget(solver))
     else:
         dtheta_dt, rates = compile_rhs(mech)
-        step_fn = _make_step(dtheta_dt, NEWTON_BUDGETS[solver])
+        step_fn = _make_step(dtheta_dt, _budget(solver))
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
-    @jax.jit
-    def integrate(k, y, dt, theta0):
-        def body(carry, y1):
-            theta, worst = carry
-            nxt, res = step_fn(theta, y1, k, dt)
-            return (nxt, jnp.maximum(worst, res)), nxt
+    if solver == SDIRK2_SOLVER:
+        def call(state, aux, yv, k, c):
+            nxt, res = step_fn(state, yv, k, c)
+            return nxt, aux, res
 
-        (_, worst), traj = jax.lax.scan(body, (theta0, 0.0), y[1:])
-        return jnp.vstack([theta0[None, :], traj]), worst
+        @jax.jit
+        def integrate(k, y, dt, theta0):
+            traj, _aux, worst = _scan_sdirk2(call, theta0, jnp.zeros(0), y, k, dt)
+            return jnp.vstack([theta0[None, :], traj]), worst
+    else:
+        @jax.jit
+        def integrate(k, y, dt, theta0):
+            def body(carry, y1):
+                theta, worst = carry
+                nxt, res = step_fn(theta, y1, k, dt)
+                return (nxt, jnp.maximum(worst, res)), nxt
+
+            (_, worst), traj = jax.lax.scan(body, (theta0, 0.0), y[1:])
+            return jnp.vstack([theta0[None, :], traj]), worst
 
     # ONE compiled program per observed species. Until 2026-09-29 this built a
     # fresh `jax.jit` on every call, so every residual evaluation re-traced and
@@ -1138,7 +1220,7 @@ def _compile_quasi_steady_integrator(mech, solver):
     rates, _dtheta_full, states, _q_rows, _q_vac = parts
     n_ads = len(mech.adsorbates)
     n_q = len(mech.quasi_steady)
-    step_fn = _make_quasi_steady_step(parts, n_q, NEWTON_BUDGETS[solver])
+    step_fn = _make_quasi_steady_step(parts, n_q, _budget(solver))
     idx = jnp.asarray(states)
     n_z = n_q + (1 if _q_vac is None else 0)
 
@@ -1156,7 +1238,10 @@ def _compile_quasi_steady_integrator(mech, solver):
         z0 = jnp.zeros(n_z)
         if n_z > n_q:
             z0 = z0.at[n_q].set(jnp.log(jnp.maximum(1.0 - jnp.sum(th0), jnp.exp(LOG_VACANCY_FLOOR))))
-        (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, z0, 0.0), y[1:])
+        if solver == SDIRK2_SOLVER:
+            traj_s, zs, worst = _scan_sdirk2(step_fn, th0, z0, y, k, dt)
+        else:
+            (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, z0, 0.0), y[1:])
         traj_s = jnp.vstack([th0[None, :], traj_s])
         # w is ZERO on a clean surface (exp(-inf)): every rate through a
         # vanished species vanishes there, as in the parent. A finite floor
@@ -1199,6 +1284,65 @@ def _compile_quasi_steady_integrator(mech, solver):
 
     return integrate, production
 
+
+
+def _compile_kvaerno3_integrator(mech):
+    """`compile_integrator` on diffrax Kvaerno3 under a PID controller.
+
+    Same API. The forcing is the linear interpolant of the grid samples (the
+    backward-Euler step reads the right-hand sample; an error-controlled solver
+    needs a function of time). The certificate is 0 for a successful, finite
+    solve and +inf otherwise, so the fitters' 1e-6 gate reads it unchanged; an
+    error-controlled solver's rejected steps are cost, not failure (fragile 35),
+    and a failed stage solve can leave `sol.result` successful with NaN output
+    (fragile 38), hence the finiteness test. Forward-mode derivatives
+    (`diffrax.ForwardMode`), which is what every fitter here takes.
+    """
+    import diffrax
+
+    from .adaptive import _fail_soft
+
+    _fail_soft()
+    dtheta_dt, rates = compile_rhs(mech)          # refuses equilibrated, lumped, quasi-steady
+    n_ads = len(mech.adsorbates)
+    solver = diffrax.Kvaerno3()
+    controller = diffrax.PIDController(rtol=KVAERNO3_RTOL, atol=KVAERNO3_RTOL * 1e-3)
+
+    def _solve(k, y, dt, theta0):
+        times = jnp.arange(y.shape[0]) * dt
+
+        def forcing(t):
+            return jax.vmap(lambda col: jnp.interp(t, times, col), in_axes=1)(y)
+
+        term = diffrax.ODETerm(lambda t, th, args: dtheta_dt(th, forcing(t), args))
+        sol = diffrax.diffeqsolve(
+            term, solver, t0=0.0, t1=times[-1], dt0=dt * 1e-3, y0=theta0, args=k,
+            saveat=diffrax.SaveAt(ts=times), stepsize_controller=controller,
+            adjoint=diffrax.ForwardMode(), max_steps=400_000, throw=False)
+        ok = (sol.result == diffrax.RESULTS.successful) & jnp.isfinite(sol.ys).all()
+        return sol.ys, jnp.where(ok, 0.0, jnp.inf)
+
+    @jax.jit
+    def integrate(k, y, dt, theta0):
+        traj, cert = _solve(k, y, dt, theta0)
+        return traj, jax.lax.stop_gradient(cert)
+
+    _compiled = {}
+
+    def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
+        coeff = _production_coefficients(mech, species)
+
+        @jax.jit
+        def _run(k, y, dt, theta0):
+            traj, _cert = _solve(k, y, dt, theta0)
+            return jax.vmap(lambda th, y1: rates(th, y1, k))(traj, y) @ coeff
+
+        _compiled[species] = _run
+        return _run(k, y, dt, theta0)
+
+    return integrate, production
 
 def clean_surface(mech):
     return jnp.zeros(len(mech.adsorbates))
