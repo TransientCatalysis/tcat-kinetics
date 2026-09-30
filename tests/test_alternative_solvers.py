@@ -62,7 +62,7 @@ def test_a_higher_order_solver_sits_closer_to_the_reference_than_backward_euler(
     ref = _reference(mech, y)
     k = 10.0 ** jnp.asarray(LOG10_K)
     theta0 = jnp.zeros(len(mech.adsorbates))
-    be, be_cert = it.compile_integrator(mech)[0](k, y, DT, theta0)
+    be, be_cert = it.compile_integrator(mech, it.BACKWARD_EULER_SOLVER)[0](k, y, DT, theta0)
     alt, cert = it.compile_integrator(mech, solver)[0](k, y, DT, theta0)
     assert float(cert) <= it.NEWTON_ADMISSIBLE and float(be_cert) <= it.NEWTON_ADMISSIBLE
     err_be = np.max(np.abs(np.asarray(be)[20:] - ref[20:]))
@@ -102,12 +102,36 @@ def test_kvaerno3_refuses_a_mechanism_with_algebraic_unknowns_by_name():
         it.compile_integrator(mech_mod.from_document(doc), it.KVAERNO3_SOLVER)
 
 
-def test_sdirk2_refuses_equilibrated_steps_and_carries_the_quasi_steady_path():
+def test_sdirk2_is_the_default_and_carries_the_equilibrated_and_quasi_steady_paths():
+    assert it.DEFAULT_SOLVER == it.SDIRK2_SOLVER
     doc = json.loads(IRREV.read_text("utf-8"))
+    # an equilibrated S1 (CO adsorption): SDIRK2 certifies, lands on the manifold, and
+    # sits closer to the parent's large-rate limit under the reference than BE does
     eq = json.loads(json.dumps(doc))
     eq["mechanism"]["steps"][0]["constraint"] = {"kind": "equilibrated"}
-    with pytest.raises(ValueError, match="DAE path"):
-        it.compile_integrator(mech_mod.from_document(eq), it.SDIRK2_SOLVER)
+    eq["free_parameters"] = [p for p in eq["free_parameters"] if p["name"] not in ("k1", "k_1")] \
+        + [{"name": "K1"}]
+    child_eq = mech_mod.from_document(eq)
+    log10 = {"K1": LOG10_K[0] - LOG10_K[1], **dict(zip(_mech().constant_names, LOG10_K))}
+    k_eq = 10.0 ** jnp.asarray([log10[n] for n in child_eq.constant_names])
+    y = _feed()
+    z0 = jnp.zeros(len(child_eq.adsorbates))
+    traj, cert = it.compile_integrator(child_eq, it.SDIRK2_SOLVER)[0](k_eq, y, DT, z0)
+    assert float(cert) <= 1e-9
+    _rhs, _rates, _S, constraint = it.compile_dae_rhs(child_eq)
+    g = jax.vmap(lambda th, y1: constraint(th, y1, k_eq))(traj[1:], y[1:])
+    assert float(jnp.max(jnp.abs(g))) < 1e-10
+    # against backward Euler on a 20x finer grid (the DAE has no diffrax reference):
+    # SDIRK2 at the data grid sits closer to it than backward Euler at the data grid
+    n = y.shape[0]
+    t, t_fine = np.arange(n) * DT, np.arange((n - 1) * 20 + 1) * DT / 20
+    y_fine = jnp.asarray(np.column_stack([np.interp(t_fine, t, np.asarray(y)[:, j]) for j in range(3)]))
+    fine = it.compile_integrator(child_eq, it.BACKWARD_EULER_SOLVER)[1](k_eq, y_fine, DT / 20, z0, "CO2")[::20]
+    prod_s = it.compile_integrator(child_eq, it.SDIRK2_SOLVER)[1](k_eq, y, DT, z0, "CO2")
+    prod_b = it.compile_integrator(child_eq, it.BACKWARD_EULER_SOLVER)[1](k_eq, y, DT, z0, "CO2")
+    err_s = float(jnp.max(jnp.abs(prod_s[20:] - fine[20:])))
+    err_b = float(jnp.max(jnp.abs(prod_b[20:] - fine[20:])))
+    assert err_s < err_b / 2, (err_s, err_b)
     # the saturated-surface child of the merged mechanism: SDIRK2 certifies, and at a
     # fine grid it agrees with backward Euler's fine-grid trajectory
     body = doc["mechanism"]
@@ -126,7 +150,7 @@ def test_sdirk2_refuses_equilibrated_steps_and_carries_the_quasi_steady_path():
     assert np.allclose(np.asarray(alt)[1:].sum(axis=1), 1.0, atol=1e-10)     # saturated
 
 
-def test_the_pulse_window_scores_nothing_before_the_first_pulse_and_ends_at_the_next_edge():
+def test_the_time_window_scores_only_its_interval_and_simulates_a_buffer_before_it():
     mech = _mech()
     n = 2001
     t = np.arange(n) * DT
@@ -134,11 +158,15 @@ def test_the_pulse_window_scores_nothing_before_the_first_pulse_and_ends_at_the_
                   | ((t > 55) & (t < 57)), 0.03, 0.0)
     y = np.column_stack([co, np.full(n, 0.19), np.full(n, 0.0)])
     run = _data.Run(label="w", temperature_K=460.0, dt=DT, y=y, observed=np.zeros(n), grid_t=t, observed_t=t)
-    w = _data.window_pulses(run, mech.gas, 2)
     edges = _data.pulse_edges(run, mech.gas)
     assert np.allclose(edges, [20.05, 30.05, 41.05, 55.05], atol=0.051)
-    assert w.observed_t[0] >= edges[0] - 1e-9                      # the dead time is not scored
-    assert abs(w.grid_t[0] - (edges[0] - _data.PULSE_BUFFER_S)) < DT  # a buffer is simulated
-    assert abs(w.observed_t[-1] - edges[2]) < DT                   # two pulses, then the next edge
-    whole = _data.window_pulses(run, mech.gas, 10)                 # more pulses than the run has
-    assert whole.observed_t[-1] == t[-1]
+    w = _data.window(run, 19.5, 41.0)
+    assert w.observed_t[0] >= 19.5 - 1e-9                          # the dead time is not scored
+    assert abs(w.grid_t[0] - (19.5 - _data.PULSE_BUFFER_S)) < DT     # a buffer is simulated
+    assert w.observed_t[-1] <= 41.0 + 1e-9 and w.observed_t[-1] > 41.0 - DT
+    assert _data.window(run, None, None).observed_t.tolist() == t.tolist()   # both open: the record
+    assert _data.window(run, 2.0, None).grid_t[0] == 0.0             # the buffer stops at the record
+    with pytest.raises(ValueError, match="not after"):
+        _data.window(run, 30.0, 20.0)
+    with pytest.raises(ValueError, match="no measurement"):
+        _data.window(run, 200.0, 300.0)

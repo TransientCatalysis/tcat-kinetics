@@ -224,8 +224,12 @@ def test_a_closure_equilibrated_step_derives_its_K_from_the_other_constants_and_
         parent_K4 = k4 - np.log10(ext_parent[-1])
         ext_child = np.asarray(cm_child.extend_log10(_log10_vector(child)))
         np.testing.assert_allclose(np.log10(ext_child[-1]), parent_K4, atol=1e-10)
-    # and the DAE path reads the derived K straight from the extended vector
-    integrate, _production = it.compile_integrator(child)
+    # and the DAE path reads the derived K straight from the extended vector. Pinned
+    # to backward Euler: at these constants (K4 ~ 3e20) its root leaves the simplex
+    # (theta 1.017 and -0.019 at the end, measured 2026-09-29) and SDIRK2's stage
+    # solve does not converge (certificate 0.087) -- the loud failure is the right
+    # one, and this test is about the plumbing, not the regime.
+    integrate, _production = it.compile_integrator(child, it.BACKWARD_EULER_SOLVER)
     k_full = cm_child.extend_log10(_log10_vector(child))
     traj, worst = integrate(k_full, _switching_gas(201), DT, jnp.zeros(4))
     assert float(worst) < 1e-9 and bool(jnp.isfinite(traj).all())

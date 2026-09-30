@@ -492,6 +492,9 @@ SDIRK2_SOLVER = "sdirk2-damped-20x20"
 KVAERNO3_SOLVER = "kvaerno3-diffrax-rtol1e-3"
 KVAERNO3_RTOL = 1e-3
 SDIRK2_GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
+#: How far outside the simplex an SDIRK2 step may land before it is retaken by
+#: backward Euler: rounding, not chemistry.
+SDIRK2_SIMPLEX_TOL = 1e-9
 MARCHING_SOLVERS = tuple(NEWTON_BUDGETS) + (SDIRK2_SOLVER, KVAERNO3_SOLVER)
 
 
@@ -514,7 +517,16 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     and on a non-equilibrated surface that sent its stage to an unphysical root:
     ~12 sigma, LESSONS 59). The FIRST step is a backward-Euler step: from a clean
     surface stage 2's starting point extrapolates outside the simplex. The forcing
-    at t + gamma h is the linear interpolant of the grid samples."""
+    at t + gamma h is the linear interpolant of the grid samples.
+
+    A step whose result leaves the simplex is retaken as a backward-Euler step
+    (order reduction at a discontinuity). No implicit Runge-Kutta method above
+    first order preserves positivity at every step size (Bolley & Crouzeix 1978),
+    and SDIRK2 does not: on an instantaneous square-wave front at saturating
+    constants its second stage converged to a root with theta_O = -0.007 and
+    theta_CO2* = -0.015 (2026-09-29), a solution of the scheme and not of the
+    chemistry. On B29's measured feed no step leaves the simplex (0 of 5179 rows
+    at the 186 C optimum), so the fallback costs nothing where the data lives."""
     g = SDIRK2_GAMMA
     extra = (1.0 - g) / g
 
@@ -528,7 +540,8 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
         def two(_):
             s1, a1, r1 = call(state, aux, y0 + g * (y1 - y0), k, g * dt)
             s2, a2, r2 = call(state + extra * (s1 - state), a1, y1, k, g * dt)
-            return s2, a2, jnp.maximum(r1, r2)
+            inside = (jnp.min(s2) >= -SDIRK2_SIMPLEX_TOL) & (1.0 - jnp.sum(s2) >= -SDIRK2_SIMPLEX_TOL)
+            return jax.lax.cond(inside, lambda _: (s2, a2, jnp.maximum(r1, r2)), be, None)
 
         nxt, naux, res = jax.lax.cond(first, be, two, None)
         return (nxt, naux, jnp.maximum(worst, res), False), (nxt, naux)
@@ -570,16 +583,27 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
 #: budgets; what they are not entitled to is sharing a mutable global.
 AXIAL_NEWTON_BUDGET = (6, 6)
 
-#: The default is the converged one. The 6x6 value is RETAINED and named so
+#: The converged backward-Euler budget. The 6x6 value is RETAINED and named so
 #: every artifact minted before 2026-09-04 stays reproducible -- that is what a
 #: solver id is for, and deleting it would strand them.
-DEFAULT_SOLVER = "backward-euler-damped-20x20"
+BACKWARD_EULER_SOLVER = "backward-euler-damped-20x20"
+
+#: The default is SDIRK2 since 2026-09-29 (PI: "accuracy has been a repeated
+#: footgun in this whole project"). Backward Euler is first order, and on B29's
+#: measured feed its error at the switching fronts is 0.91 of the residual sigma
+#: -- a model-form error of the integrator's making that the fit absorbs into the
+#: constants; SDIRK2 at the same grid is 0.08 sigma for twice the cost (LESSONS 59).
+#: Kvaerno3 is as accurate and faster per Jacobian, but its adaptive step
+#: selection makes the objective non-smooth at its tolerance: on the end-to-end
+#: B29 fit the guards found 6 of 9 columns unusable and optimality stalled at
+#: 1e-5, where SDIRK2 kept every column at 8e-9. So it stays a named alternative.
+DEFAULT_SOLVER = SDIRK2_SOLVER
 
 #: The worst backward-Euler residual a trajectory may carry and still be read as
 #: a solution. Matches the threshold the axial/PSU chain already gates on.
 NEWTON_ADMISSIBLE = 1e-6
 
-N_PROJECTED, N_POLISH = NEWTON_BUDGETS[DEFAULT_SOLVER]
+N_PROJECTED, N_POLISH = NEWTON_BUDGETS[BACKWARD_EULER_SOLVER]
 
 #: Kept for metadata: the total implicit-solve budget per step.
 N_NEWTON = N_PROJECTED + N_POLISH
@@ -820,11 +844,6 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
             "cleared-denominator DAE that combines them is a named follow-up. Lump "
             "after the last equilibration, or equilibrate before the lump.")
     if mech.equilibrated_steps:
-        if solver == SDIRK2_SOLVER:
-            raise ValueError(
-                f"{mech.spec_id} has equilibrated steps; {SDIRK2_SOLVER} does not implement the "
-                "DAE path yet (its extents are stage-scaled and production reads them as rates). "
-                f"Use {DEFAULT_SOLVER}.")
         return _compile_dae_integrator(mech, solver)
     if lumped:
         dtheta_dt, rates, dtheta_dt_at = compile_rational_rhs(mech)
@@ -926,22 +945,36 @@ def _compile_dae_integrator(mech, solver):
     rhs_kin, rates_kin, S_eq, constraint = compile_dae_rhs(mech)
     n_ads = len(mech.adsorbates)
     n_eq = len(mech.equilibrated_steps)
-    step_fn = _make_dae_step(rhs_kin, S_eq, constraint, n_ads, NEWTON_BUDGETS[solver])
+    step_fn = _make_dae_step(rhs_kin, S_eq, constraint, n_ads, _budget(solver))
     kinetic_positions = [i for i in range(len(mech.steps)) if i not in mech.equilibrated_steps]
     order = np.argsort(list(kinetic_positions) + list(mech.equilibrated_steps))
+    sdirk = solver == SDIRK2_SOLVER
 
     @jax.jit
     def integrate_full(k, y, dt, theta0):
-        def body(carry, y1):
-            theta, xi, worst = carry
-            nxt, nxi, res = step_fn(theta, xi, y1, k, dt)
-            return (nxt, nxi, jnp.maximum(worst, res)), (nxt, nxi)
+        """(trajectory, equilibrated RATES, certificate). Backward Euler's extent
+        over a step is dt times the rate; an SDIRK2 stage's is c times the rate at
+        the stage, with c = dt on the first (backward-Euler) step and gamma dt
+        after, so the stage solve is wrapped to carry the RATE -- the scheme is
+        stiffly accurate, so the last stage's rate is the rate at the new point."""
+        if sdirk:
+            def call(state, rate, yv, k, c):
+                nxt, nxi, res = step_fn(state, rate * c, yv, k, c)
+                return nxt, nxi / c, res
 
-        (_, _, worst), (traj, extents) = jax.lax.scan(
-            body, (theta0, jnp.zeros(n_eq), 0.0), y[1:])
+            traj, r_eq, worst = _scan_sdirk2(call, theta0, jnp.zeros(n_eq), y, k, dt)
+        else:
+            def body(carry, y1):
+                theta, xi, worst = carry
+                nxt, nxi, res = step_fn(theta, xi, y1, k, dt)
+                return (nxt, nxi, jnp.maximum(worst, res)), (nxt, nxi)
+
+            (_, _, worst), (traj, extents) = jax.lax.scan(
+                body, (theta0, jnp.zeros(n_eq), 0.0), y[1:])
+            r_eq = extents / dt
         traj = jnp.vstack([theta0[None, :], traj])
-        extents = jnp.vstack([jnp.zeros((1, n_eq)), extents])
-        return traj, extents, worst
+        r_eq = jnp.vstack([jnp.zeros((1, n_eq)), r_eq])
+        return traj, r_eq, worst
 
     @jax.jit
     def integrate(k, y, dt, theta0):
@@ -961,13 +994,13 @@ def _compile_dae_integrator(mech, solver):
 
         @jax.jit
         def _run(k, y, dt, theta0):
-            traj, extents, _worst = integrate_full(k, y, dt, theta0)
+            traj, r_eq, _worst = integrate_full(k, y, dt, theta0)
 
             def at(theta, y1):
                 return rates_kin(theta, y1, k)
 
             r_kin = jax.vmap(at)(traj, y)
-            r_all = jnp.concatenate([r_kin, extents / dt], axis=1)[:, order]
+            r_all = jnp.concatenate([r_kin, r_eq], axis=1)[:, order]
             return r_all @ coeff
 
         _compiled[species] = _run

@@ -443,31 +443,41 @@ def pulse_edges(run, gas, species="CO"):
     return np.asarray(run.grid_t)[rise]
 
 
-def window_pulses(run, gas, n_pulses, *, species="CO", buffer_s=PULSE_BUFFER_S):
-    """The run cut to its first `n_pulses` pulses, dead time discarded.
+def window(run, start_time=None, end_time=None, *, buffer_s=PULSE_BUFFER_S):
+    """The run cut to the scored interval [start_time, end_time], in the record's clock (s).
 
-    Scored stamps run from the first rising edge of `species` to the next
-    rising edge after the last pulse kept (so the last pulse's relaxation is
-    in the window), or to the end of the record. The integrator starts
-    `buffer_s` before the first edge from a clean surface; the steady dead time
-    before that is neither integrated nor scored, since it carries no
-    information about the constants (the CO2 signal is flat there) and scoring
-    it only inflates the sample count. Measured 2026-09-29 on B29 at 186 C:
-    nine pulses keep every constant of the reduced five-constant model
-    identifiable at about half the cost of the full record (LESSONS 59).
+    Stamps inside the interval are scored; the integrator starts `buffer_s`
+    before `start_time` (or at the record's start, whichever is later) from a
+    clean surface, so the initial condition has washed out by the first scored
+    stamp. Either bound may be None: the record's own start or end. The steady
+    dead time before the first forcing pulse carries no information about the
+    constants (the CO2 signal is flat there) and scoring it only inflates the
+    sample count, which is why the notebooks start just before the first rising
+    edge (`pulse_edges` finds it). Measured 2026-09-29 on B29 at 186 C: nine
+    pulses keep every constant of the reduced five-constant model identifiable
+    at about half the cost of the full record (LESSONS 59).
+
+    The buffer washes out a clean-surface start. Before the first pulse the
+    surface relaxes under a constant feed, so 5 s is ample; a start_time in the
+    middle of a pulse train asks more of it, and the buffer is then part of what
+    the window means -- which is why it is a constant, not a knob.
     """
-    edges = pulse_edges(run, gas, species)
-    if len(edges) == 0:
-        raise ValueError(f"{run.label}: no rising edge of {species} in the forcing; nothing to window")
-    t_first = float(edges[0])
-    t_end = float(edges[n_pulses]) if len(edges) > n_pulses else float(run.grid_t[-1])
-    grid = (run.grid_t >= t_first - buffer_s - 1e-9) & (run.grid_t <= t_end + 1e-9)
-    observed_t = np.asarray(run.grid_t if run.observed_t is None else run.observed_t)
-    stamps = (observed_t >= t_first - 1e-9) & (observed_t <= t_end + 1e-9)
     import dataclasses
 
+    grid_t = np.asarray(run.grid_t)
+    observed_t = np.asarray(grid_t if run.observed_t is None else run.observed_t)
+    t0 = float(grid_t[0]) if start_time is None else float(start_time)
+    t1 = float(grid_t[-1]) if end_time is None else float(end_time)
+    if t1 <= t0:
+        raise ValueError(f"{run.label}: end_time {t1} s is not after start_time {t0} s")
+    grid = (grid_t >= t0 - buffer_s - 1e-9) & (grid_t <= t1 + 1e-9)
+    stamps = (observed_t >= t0 - 1e-9) & (observed_t <= t1 + 1e-9)
+    if grid.sum() < 2 or not stamps.any():
+        raise ValueError(
+            f"{run.label}: the window {t0}-{t1} s holds no measurement; the record spans "
+            f"{grid_t[0]:.2f}-{grid_t[-1]:.2f} s")
     return dataclasses.replace(
-        run, label=run.label, y=np.asarray(run.y)[grid], grid_t=np.asarray(run.grid_t)[grid],
+        run, label=run.label, y=np.asarray(run.y)[grid], grid_t=grid_t[grid],
         observed=np.asarray(run.observed)[stamps], observed_t=observed_t[stamps],
         censored=None if run.censored is None else np.asarray(run.censored)[stamps])
 
