@@ -170,3 +170,23 @@ def test_the_time_window_scores_only_its_interval_and_simulates_a_buffer_before_
         _data.window(run, 30.0, 20.0)
     with pytest.raises(ValueError, match="no measurement"):
         _data.window(run, 200.0, 300.0)
+
+
+def test_an_sdirk2_step_that_misses_the_certificate_is_retaken_by_backward_euler(monkeypatch):
+    """The retake GATES: with the admissibility threshold below any residual every
+    second-order step counts as failed, and the trajectory must then be backward
+    Euler's to the bit. Without the retake, a second stage started from its
+    extrapolated point certified 1.25e-4 on a joint CO2* child where backward Euler
+    certified 4e-7 (2026-09-29)."""
+    mech = _mech()
+    y = _feed(101)
+    k = 10.0 ** jnp.asarray(LOG10_K)
+    theta0 = jnp.zeros(len(mech.adsorbates))
+    monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", -1.0)
+    monkeypatch.setattr(it, "_budget", lambda solver: (20, 20))
+    retaken, _ = it.compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
+    be, _ = it.compile_integrator(mech, it.BACKWARD_EULER_SOLVER)[0](k, y, DT, theta0)
+    np.testing.assert_array_equal(np.asarray(retaken), np.asarray(be))
+    monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", 1e-6)
+    second, _ = it.compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
+    assert np.max(np.abs(np.asarray(second) - np.asarray(be))) > 1e-6      # and normally it is not

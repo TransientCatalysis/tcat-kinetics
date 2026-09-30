@@ -472,23 +472,27 @@ NEWTON_BUDGETS = {
     "backward-euler-damped-20x20": (20, 20),
 }
 
-#: ALTERNATIVE gradientless solvers (PI, 2026-09-29; measured in LESSONS 59).
-#: Each is a different computation under its own hashed name; the default
-#: stays backward Euler until the PI moves it.
+#: The higher-order gradientless solvers (PI, 2026-09-29; measured in LESSONS
+#: 59). Each is a different computation under its own hashed name.
 #:
-#: `sdirk2-damped-20x20`: Alexander's two-stage SDIRK (L-stable, stiffly
+#: `sdirk2-damped-20x40`: Alexander's two-stage SDIRK (L-stable, stiffly
 #: accurate, second order), each stage the backward-Euler step's own Newton
-#: solve with a 20 + 20 budget, so the equilibrated-free algebraic paths
-#: (lumped, quasi-steady) carry over unchanged. Against an error-controlled
-#: reference on B29's measured forcing it is off by 0.08 residual sigma at the
-#: data grid where backward Euler is off by 0.91.
+#: solve, so every algebraic path (lumped, quasi-steady, equilibrated) carries
+#: over. Against an error-controlled reference on B29's measured forcing it is
+#: off by 0.08 residual sigma at the data grid where backward Euler is off by
+#: 0.91. The budget is 20 projected + 40 polish iterations, not backward Euler's
+#: 20 + 20: the second stage starts from an EXTRAPOLATED point, and at the joint
+#: CO2* child's refit endpoint 20 + 20 left a stage at 1.25e-4 where 20 + 30 and
+#: above reach 1.4e-7 (2026-09-29). A step whose stages still miss the
+#: admissibility certificate, or leave the simplex, is retaken by backward Euler
+#: (`_scan_sdirk2`), so this solver never certifies worse than backward Euler.
 #:
 #: `kvaerno3-diffrax-rtol1e-3`: diffrax's Kvaerno3 (L-stable ESDIRK with an
 #: embedded error estimate) under a PID controller at rtol 1e-3, forward-mode
 #: derivatives. 0.07 sigma, backward Euler's residual cost, a 2.6x faster
 #: Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
 #: ODEs, and an equilibrated extent or a scaled coverage is an algebraic unknown.
-SDIRK2_SOLVER = "sdirk2-damped-20x20"
+SDIRK2_SOLVER = "sdirk2-damped-20x40"
 KVAERNO3_SOLVER = "kvaerno3-diffrax-rtol1e-3"
 KVAERNO3_RTOL = 1e-3
 SDIRK2_GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
@@ -502,7 +506,7 @@ def _budget(solver):
     if solver in NEWTON_BUDGETS:
         return NEWTON_BUDGETS[solver]
     if solver == SDIRK2_SOLVER:
-        return (20, 20)
+        return (20, 40)
     raise ValueError(f"unknown gradientless solver {solver!r}; expected one of {list(MARCHING_SOLVERS)}")
 
 
@@ -519,8 +523,11 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     surface stage 2's starting point extrapolates outside the simplex. The forcing
     at t + gamma h is the linear interpolant of the grid samples.
 
-    A step whose result leaves the simplex is retaken as a backward-Euler step
-    (order reduction at a discontinuity). No implicit Runge-Kutta method above
+    A step whose result leaves the simplex, or whose stages miss the
+    admissibility certificate, is retaken as a backward-Euler step (order
+    reduction where the second-order step fails): the second stage starts from
+    an extrapolated point and is the harder solve, so without the retake this
+    scheme could certify WORSE than backward Euler on the same trajectory. No implicit Runge-Kutta method above
     first order preserves positivity at every step size (Bolley & Crouzeix 1978),
     and SDIRK2 does not: on an instantaneous square-wave front at saturating
     constants its second stage converged to a root with theta_O = -0.007 and
@@ -540,8 +547,10 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
         def two(_):
             s1, a1, r1 = call(state, aux, y0 + g * (y1 - y0), k, g * dt)
             s2, a2, r2 = call(state + extra * (s1 - state), a1, y1, k, g * dt)
+            res = jnp.maximum(r1, r2)
             inside = (jnp.min(s2) >= -SDIRK2_SIMPLEX_TOL) & (1.0 - jnp.sum(s2) >= -SDIRK2_SIMPLEX_TOL)
-            return jax.lax.cond(inside, lambda _: (s2, a2, jnp.maximum(r1, r2)), be, None)
+            good = inside & (res <= NEWTON_ADMISSIBLE)
+            return jax.lax.cond(good, lambda _: (s2, a2, res), be, None)
 
         nxt, naux, res = jax.lax.cond(first, be, two, None)
         return (nxt, naux, jnp.maximum(worst, res), False), (nxt, naux)
