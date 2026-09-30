@@ -636,9 +636,10 @@ def _build_quasi_steady(mech, runs, gas_parents, **kwargs) -> JointThermoModel:
     this one maps onto it linearly (`to_inner`) and onto the child's constants
     exactly (`qss_transform`).
     """
-    structure_doc = copy.deepcopy(mech.document)
-    raw_entries = structure_doc["mechanism"].pop("quasi_steady")
     from . import mechanism as _mech
+
+    raw_entries = copy.deepcopy(mech.document["mechanism"]["quasi_steady"])
+    structure_doc = _mech.strip_quasi_steady(mech.document)
 
     structure = _mech.from_document(structure_doc)
     inner = build(structure, runs, gas_parents, **kwargs)
@@ -772,8 +773,8 @@ def landscape_names(document: dict) -> tuple[tuple[str, ...], dict[str, tuple[fl
     without data: what `tcat-reduce` writes into the child's `free_parameters`."""
     from . import mechanism as _mech
 
-    doc = copy.deepcopy(document)
-    entries = doc["mechanism"].pop("quasi_steady", [])
+    entries = copy.deepcopy(document["mechanism"].get("quasi_steady", []))
+    doc = _mech.strip_quasi_steady(document)
     structure = _mech.from_document(doc)
     block = doc["thermodynamics"]
     inner = build(structure, (), block["gas_parents"], parameterisation=block["parameterisation"])

@@ -54,26 +54,43 @@ def _merged() -> dict:
     return doc
 
 
+#: The terms each limit scales (their constants become k / k_ref^p and carry a
+#: prime), as tcat-reduce's rewrite marks them.
+_SCALED = {"*": {1: [], 2: ["forward"], 3: ["forward"]}, "O*": {3: ["reverse"]}}
+
+
 def _child(*species) -> dict:
     doc = _merged()
     doc["mechanism"]["quasi_steady"] = [dict(s) for s in species]
     refs = {f"k{s['reference']['step']}" for s in species}
     doc["free_parameters"] = [p for p in doc["free_parameters"] if p["name"] not in refs]
+    for s_ in species:
+        for number, marks in _SCALED[s_["species"]].items():
+            raw = doc["mechanism"]["steps"][number - 1]
+            raw["modified"] = sorted(set(raw.get("modified", [])) | set(marks))
+            if not raw["modified"]:
+                raw.pop("modified")
+    for p in doc["free_parameters"]:
+        number = int(p["name"].lstrip("k_"))
+        direction = "reverse" if p["name"].startswith("k_") else "forward"
+        if direction in doc["mechanism"]["steps"][number - 1].get("modified", []):
+            p["name"] += "'"
     doc["spec_id"] = "test-child-" + "-".join("vacancy" if s["species"] == "*" else "oxygen"
                                               for s in species)
     return doc
 
 
 def _child_constants(species) -> dict:
-    """The child's constants at the parent's point: k / k_ref^p per scaled term."""
+    """The child's constants at the parent's point: k / k_ref^p per scaled term,
+    under their primed names."""
     c = dict(PARENT_LOG10)
     names = {s["species"] for s in species}
     if "*" in names:
-        c["k2"] -= c["k1"]
-        c["k3"] -= c["k1"]
+        c["k2'"] = c.pop("k2") - c["k1"]
+        c["k3'"] = c.pop("k3") - c["k1"]
         del c["k1"]
     if "O*" in names:
-        c["k_3"] -= 2 * c["k4"]
+        c["k_3'"] = c.pop("k_3") - 2 * c["k4"]
         del c["k4"]
     return c
 
@@ -97,15 +114,15 @@ def _parent_at(species, m):
     """The parent with every scaled constant multiplied by lambda^p, lambda = 10^m,
     starting from the child's constants: the path along which the child is a limit."""
     child = _child_constants(species)
-    out = dict(child)
+    out = {n: v for n, v in child.items() if not n.endswith("'")}
     names = {s["species"] for s in species}
     if "*" in names:
         out["k1"] = m
-        out["k2"] = child["k2"] + m
-        out["k3"] = child["k3"] + m
+        out["k2"] = child["k2'"] + m
+        out["k3"] = child["k3'"] + m
     if "O*" in names:
         out["k4"] = PARENT_LOG10["k4"] + m if "*" not in names else m
-        out["k_3"] = child["k_3"] + 2 * out["k4"]
+        out["k_3"] = child["k_3'"] + 2 * out["k4"]
     for n in PARENT_LOG10:
         out.setdefault(n, PARENT_LOG10[n])
     return out
@@ -141,7 +158,7 @@ def test_the_saturated_surface_sums_to_one_and_a_vanished_adsorbate_reads_zero()
 
 def test_a_reference_term_has_no_slot_and_what_survives_keeps_its_name():
     mech = mech_mod.from_document(_child(VACANCY, OXYGEN))
-    assert mech.constant_names == ("k_1", "k2", "k_2", "k3", "k_3")
+    assert mech.constant_names == ("k_1", "k2'", "k_2", "k3'", "k_3'")   # modified -> primed
     assert mech.steps[0]["forward_unit"] and mech.steps[0]["forward_index"] is None
     assert mech.steps[3]["forward_unit"] and mech.steps[3]["forward_index"] is None
     assert mech.quasi_steady_species == ("*", "O*")
@@ -217,7 +234,7 @@ def test_o_star_alone_is_solved_on_a_nearly_saturated_surface():
     saturated = dict(PARENT_LOG10, k1=8.5, k2=7.2, k3=5.7, k_3=12.7, k4=6.8)
     child = _child(OXYGEN)
     constants = dict(saturated)
-    constants["k_3"] -= 2 * constants.pop("k4")
+    constants["k_3'"] = constants.pop("k_3") - 2 * constants.pop("k4")
     child_prod, traj, worst = _production(child, constants)
     assert worst <= it.NEWTON_ADMISSIBLE
     assert (1.0 - traj[1:].sum(axis=1)).min() < 1e-5            # the regime that failed

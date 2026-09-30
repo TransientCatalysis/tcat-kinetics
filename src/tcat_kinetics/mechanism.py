@@ -209,14 +209,18 @@ def from_document(document: dict) -> Mechanism:
             equilibrium_index = len(names)
             names.append(f"K{i}")
         else:
+            # A constant a reduction has MODIFIED (a combination of the parent's)
+            # carries a prime, so it is never read as the elementary constant of
+            # the same name (PI, 2026-09-29): k2' = k2 / k1 on a saturated surface.
+            modified = set(raw.get("modified") or ())
             forward_index = None
             if (i, "forward") not in unit_terms:
                 forward_index = len(names)
-                names.append(f"k{i}")
+                names.append(f"k{i}" + ("'" if "forward" in modified else ""))
             reverse_index = None
             if raw["reversible"] and not constraint and (i, "reverse") not in unit_terms:
                 reverse_index = len(names)
-                names.append(f"k_{i}")
+                names.append(f"k_{i}" + ("'" if "reverse" in modified else ""))
         # A rational rate law's denominator constants are FREE parameters,
         # packed right after the step's own constants so the vector reads in
         # step order: k4, Q4a, Q4b, k5, ... Each is a ratio of two of the
@@ -415,6 +419,39 @@ def _check_quasi_steady(quasi_steady, steps, adsorbates) -> None:
                                           for s in steps for d in ("forward", "reverse")
                                           if d == "forward" or s["reversible"]):
             raise ValueError(f"quasi_steady {q['species']!r}: no rate term carries it")
+
+
+def strip_quasi_steady(document: dict) -> dict:
+    """The document's elementary STRUCTURE: its quasi-steady declarations removed,
+    and with them the primes they put on the terms that carry a vanished species
+    (those constants are the parent's again in the structure). A prime a lump or
+    a Briggs-Haldane merge wrote stays: that step itself is a combination."""
+    import copy as _copy
+
+    doc = _copy.deepcopy(document)
+    entries = doc["mechanism"].pop("quasi_steady", None) or []
+    if not entries:
+        return doc
+    probe = _copy.deepcopy(doc)
+    for raw in probe["mechanism"]["steps"]:
+        raw.pop("modified", None)
+    mech = from_document(probe)
+    ads = list(mech.adsorbates)
+    indices = [None if e["species"] == "*" else ads.index(e["species"]) for e in entries]
+    refs = {(int(e["reference"]["step"]), e["reference"]["direction"]) for e in entries}
+    for step, raw in zip(mech.steps, doc["mechanism"]["steps"]):
+        marks = list(raw.get("modified") or [])
+        for direction in ("forward", "reverse"):
+            if direction == "reverse" and not step["reversible"]:
+                continue
+            carries = any(species_power(step, direction, i) for i in indices)
+            if carries and (step["step_number"], direction) not in refs and direction in marks:
+                marks.remove(direction)
+        if marks:
+            raw["modified"] = marks
+        else:
+            raw.pop("modified", None)
+    return doc
 
 
 def require_no_quasi_steady(mech: "Mechanism", where: str) -> None:
