@@ -236,10 +236,6 @@ class JointThermoModel:
     psi_select: np.ndarray = None
     removed: np.ndarray = None
     reference_adsorbate: str = None
-    #: Parameters held at a value rather than estimated. Empty for every model
-    #: this module builds today; kept so a caller's pins and a model's own
-    #: holds are one mechanism in `fit_joint`.
-    held: dict = field(default_factory=dict)
     #: The marching solver every consumer integrates THIS model with (None =
     #: `integrate.DEFAULT_SOLVER`). On the model because the fitter, the
     #: reduction's evidence and scoring, and the designer must integrate one
@@ -258,11 +254,6 @@ class JointThermoModel:
     def integrator(self):
         """`integrate.compile_integrator` for this model's mechanism and solver."""
         return _int.compile_integrator(self.mech, self.solver or _int.DEFAULT_SOLVER)
-
-    @property
-    def n_free(self):
-        """Parameters the fit moves."""
-        return self.n_params - len(self.held)
 
     def to_structure(self, theta):
         """This model's parameters in the STRUCTURE's barrier coordinates."""
