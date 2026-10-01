@@ -40,6 +40,25 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 
 
+def _denominator_at(step, theta, theta_v, y, k, gas_index):
+    """`constant_term + sum k[slot] * factors` of a rational step, or 1."""
+    block = step["denominator"]
+    if block is None:
+        return 1.0
+    total = block["constant_term"]
+    for term in block["terms"]:
+        value = k[term["slot"]]
+        for idx, power in term.get("adsorbates", {}).items():
+            value = value * theta[idx] ** power
+        if term.get("sites"):
+            value = value * theta_v ** term["sites"]
+        if "gas" in term:
+            name, power = term["gas"]
+            value = value * y[gas_index[name]] ** power
+        total = total + value
+    return total
+
+
 def compile_rhs(mech):
     """Build the coverage right-hand side for ANY microkinetic mechanism.
 
@@ -50,16 +69,51 @@ def compile_rhs(mech):
 
     This is what makes switching mechanisms free. Nothing downstream knows how
     many steps there are, which are reversible, or what the species are called.
+
+    A mechanism with quasi-equilibrated steps has no right-hand side in this
+    sense -- their rates are unknowns of an algebraic constraint, not functions
+    of the state -- so it is REFUSED here, by name. Every other integrator in the
+    library (the bed, the error-controlled solver, the gas twin) starts from this
+    function, which makes this the one refusal that covers them all. The
+    gradientless path handles such mechanisms through `compile_dae_rhs`.
     """
+    from .mechanism import require_kinetic_steps, require_mass_action_rates
+
+    require_kinetic_steps(mech, "compile_rhs")
+    require_mass_action_rates(mech, "compile_rhs", allow_denominator=True)
+    return _compile_kinetic_part(mech, list(mech.steps))
+
+
+def _compile_kinetic_part(mech, kinetic):
+    """The mass-action body of `compile_rhs`, over the steps in ``kinetic``.
+
+    Factored so the DAE path can build the kinetic half of its residual from
+    EXACTLY the computation the plain path uses -- same loop, same operation
+    order -- while skipping the equilibrated steps. For a mechanism without
+    equilibrated steps ``kinetic`` is every step and this IS `compile_rhs`; the
+    gradientless golden (`tests/test_gradientless_golden.py`) holds that
+    bit-identical.
+
+    ``rates`` returns one entry per step in ``kinetic``, in that order; the DAE
+    path re-interleaves them with the multipliers in specification order.
+    """
+    from .mechanism import require_no_quasi_steady
+
+    # The shared mass-action body reads a slot for every term; a quasi-steady
+    # reference term has none (fragile 45: k[None] broadcasts). One refusal
+    # here covers compile_rhs, the DAE path, and everything built on them.
+    require_no_quasi_steady(mech, "the mass-action rate body")
     n_ads = len(mech.adsorbates)
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
     # The no-projection Newton in `_make_step` leans on the residual being
     # polynomial in theta: smooth and finite for the slightly negative
     # excursions a damped iterate can make. Integer exponents guarantee that;
-    # a fractional one would make theta**s NaN below zero, silently.
+    # a fractional one would make theta**s NaN below zero, silently. Checked
+    # over EVERY step, equilibrated ones included: their constraint rows are
+    # polynomial for the same reason.
     for step in mech.steps:
-        exponents = [step["sites_left"], step["sites_right"],
+        exponents = [step["sites_left"], step["sites_right"], step["rate_sites"],
                      *step["reactants"].values(), *step["products"].values()]
         for e in exponents:
             if float(e) != int(e):
@@ -68,6 +122,20 @@ def compile_rhs(mech):
                     f"exponent {e!r}; the projection-free implicit step "
                     "requires a polynomial residual (integer site counts and "
                     "stoichiometries)")
+    # A NEGATIVE rate exponent (a step lumped through an equilibrated
+    # intermediate: rate ~ theta_v**-1) is rational, not polynomial, and this
+    # body must never see one: `compile_rhs` refuses it, and the gradientless
+    # path solves such a mechanism through `compile_rational_rhs`, where the
+    # denominator is CLEARED from the residual before Newton sees it.
+    for step in kinetic:
+        if step["rate_sites"] < 0:
+            raise ValueError(
+                f"step {step['name']!r} divides its rate by the vacancy (site exponent "
+                f"{step['rate_sites']}); the mass-action body cannot evaluate it")
+    # A rational DENOMINATOR (a Briggs-Haldane lump, `constant_term + sum Q m`)
+    # is welcome here: bounded below by its constant term for non-negative
+    # coverages, it is as ordinary as mass action for the implicit step, and
+    # a mechanism without one computes exactly what it always did.
 
     def rates(theta, y, k):
         """Rate of progress of each step.
@@ -78,18 +146,94 @@ def compile_rhs(mech):
         """
         theta_v = 1.0 - jnp.sum(theta)
         out = []
+        for step in kinetic:
+            fwd = k[step["forward_index"]]
+            for idx, stoich in step["reactants"].items():
+                fwd = fwd * theta[idx] ** stoich
+            fwd = fwd * theta_v ** step["rate_sites"]
+            if step["gas_reactant"] is not None:
+                fwd = fwd * y[gas_index[step["gas_reactant"]]]
+
+            net = fwd
+            if step["reverse_index"] is not None:
+                rev = k[step["reverse_index"]]
+                for idx, stoich in step["products"].items():
+                    rev = rev * theta[idx] ** stoich
+                rev = rev * theta_v ** step["sites_right"]
+                if step["gas_product"] is not None:
+                    rev = rev * y[gas_index[step["gas_product"]]]
+                net = fwd - rev
+            if step["denominator"] is not None:
+                # One denominator for BOTH directions: the reversible
+                # Briggs-Haldane law (k_p Pf - K_rev Pr) / (1 + Q m) shares it, and
+                # that is what keeps the lumped step's equilibrium (net = 0 at
+                # K_rev Pr = k_p Pf) independent of Q -- detailed balance on the
+                # numerator alone.
+                net = net / _denominator_at(step, theta, theta_v, y, k, gas_index)
+            out.append(net)
+        return jnp.stack(out)
+
+    def dtheta_dt(theta, y, k):
+        r = rates(theta, y, k)
+        d = jnp.zeros(n_ads)
+        for j, step in enumerate(kinetic):
+            for idx, stoich in step["reactants"].items():
+                d = d.at[idx].add(-stoich * r[j])
+            for idx, stoich in step["products"].items():
+                d = d.at[idx].add(stoich * r[j])
+        return d
+
+    return dtheta_dt, rates
+
+
+def compile_rational_rhs(mech):
+    """A mechanism with a lumped step: rates that divide by the vacancy.
+
+    A step lumped through an equilibrated intermediate (`rate_law.site_exponent`
+    < 0) has a rate ~ theta_v**-1: the site the equilibrium released before the
+    slow step. That is the honest limit and it is singular at a full surface,
+    so the SOLVE has to keep the vacancy positive by construction rather than
+    by luck. Clearing the denominator (posing theta_v**p (x - theta) = dt N(x))
+    was tried first and is the wrong trick here: it adds a spurious root
+    manifold at theta_v = 0 that Newton finds from a clean surface at
+    k1 = 10^3.4, because near saturation it weights the true dynamics by
+    theta_v**p and solves N(x) = 0 instead. The trick that fits is the one stiff
+    surface-kinetics solvers use for a positive quantity: carry the vacancy as
+    z = ln theta_v, an unknown of the implicit step beside the coverages, with
+    the site balance exp(z) + sum theta = 1 as an explicit equation. exp is
+    entire, 1/theta_v is exp(-z), Newton cannot cross zero, and there are no
+    extraneous roots -- see `_make_rational_step`.
+
+    Returns ``(dtheta_dt, rates, rates_at)``: the rational right-hand side and
+    per-step rates on the site balance (for production and certificates, on a
+    trajectory whose roots all have theta_v > 0), and ``rates_at(theta,
+    theta_v, y, k)`` with the vacancy supplied, which the step uses.
+    """
+    from .mechanism import require_kinetic_steps
+
+    require_kinetic_steps(mech, "compile_rational_rhs")
+    if not any(s["rate_sites"] < 0 for s in mech.steps):
+        raise ValueError(f"{mech.spec_id} has no lumped step; use compile_rhs")
+    n_ads = len(mech.adsorbates)
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+    for step in mech.steps:
+        for e in (step["sites_left"], step["sites_right"], step["rate_sites"],
+                  *step["reactants"].values(), *step["products"].values()):
+            if float(e) != int(e):
+                raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
+
+    def rates_at(theta, theta_v, y, k):
+        out = []
         for step in mech.steps:
             fwd = k[step["forward_index"]]
             for idx, stoich in step["reactants"].items():
                 fwd = fwd * theta[idx] ** stoich
-            fwd = fwd * theta_v ** step["sites_left"]
+            fwd = fwd * theta_v ** step["rate_sites"]
             if step["gas_reactant"] is not None:
                 fwd = fwd * y[gas_index[step["gas_reactant"]]]
-
             if step["reverse_index"] is None:
                 out.append(fwd)
                 continue
-
             rev = k[step["reverse_index"]]
             for idx, stoich in step["products"].items():
                 rev = rev * theta[idx] ** stoich
@@ -99,8 +243,7 @@ def compile_rhs(mech):
             out.append(fwd - rev)
         return jnp.stack(out)
 
-    def dtheta_dt(theta, y, k):
-        r = rates(theta, y, k)
+    def stoich_sum(r):
         d = jnp.zeros(n_ads)
         for j, step in enumerate(mech.steps):
             for idx, stoich in step["reactants"].items():
@@ -109,7 +252,183 @@ def compile_rhs(mech):
                 d = d.at[idx].add(stoich * r[j])
         return d
 
-    return dtheta_dt, rates
+    def rates(theta, y, k):
+        return rates_at(theta, 1.0 - jnp.sum(theta), y, k)
+
+    def dtheta_dt(theta, y, k):
+        return stoich_sum(rates(theta, y, k))
+
+    def dtheta_dt_at(theta, theta_v, y, k):
+        return stoich_sum(rates_at(theta, theta_v, y, k))
+
+    return dtheta_dt, rates, dtheta_dt_at
+
+
+#: The vacancy the predictor floors ln theta_v at: 1e-15 of a monolayer, below
+#: anything the data resolves; it seeds the guess only.
+LOG_VACANCY_FLOOR = -34.5
+
+
+def _make_rational_step(dtheta_dt, dtheta_dt_at, n_ads, budget=None):
+    """`_make_step` with the vacancy carried as z = ln theta_v.
+
+    Unknowns ``x = [theta_next, z]``; rows: the backward-Euler balance of every
+    coverage with the vacancy taken as exp(z), and the site balance
+    exp(z) + sum theta_next - 1 = 0. Square, smooth, positive by construction:
+    a globalising iterate can put theta at the simplex edge and z at -30
+    without a single division. The IFT tangent is on the augmented Jacobian
+    and unchanged in kind. The certificate is read on the RATIONAL residual at
+    the site balance, so it is finite exactly when the root is a solution with
+    theta_v > 0 -- the site-balance row makes the two vacancies agree there.
+    """
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+
+    def _step(theta, y1, k, dt):
+        theta_v0 = jnp.maximum(1.0 - jnp.sum(theta), jnp.exp(LOG_VACANCY_FLOOR))
+        theta_guess = _project(theta + dt * dtheta_dt_at(theta, theta_v0, y1, k))
+        z_guess = jnp.log(jnp.maximum(1.0 - jnp.sum(theta_guess), jnp.exp(LOG_VACANCY_FLOOR)))
+        guess = jnp.concatenate([theta_guess, jnp.asarray([z_guess])])
+
+        def residual(x):
+            th, z = x[:n_ads], x[n_ads]
+            theta_v = jnp.exp(z)
+            balance = th - theta - dt * dtheta_dt_at(th, theta_v, y1, k)
+            site = theta_v + jnp.sum(th) - 1.0
+            return jnp.concatenate([balance, jnp.asarray([site])])
+
+        def project(x):
+            return jnp.concatenate([_project(x[:n_ads]),
+                                    jnp.asarray([jnp.clip(x[n_ads], LOG_VACANCY_FLOOR, 0.0)])])
+
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
+
+            def projected(x, _):
+                return project(x - jnp.linalg.solve(jac(x), f(x))), None
+
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            return x
+
+        def tangent_solve(g, y):
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(y)), y)
+
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        th = x[:n_ads]
+        resnorm = jax.lax.stop_gradient(
+            jnp.max(jnp.abs(th - theta - dt * dtheta_dt(th, y1, k))))
+        return th, resnorm
+
+    return _step
+
+
+def compile_dae_rhs(mech):
+    """The pieces of the index-1 DAE for a mechanism with equilibrated steps.
+
+    Returns ``(rhs_kin, rates_kin, S_eq, constraint)``:
+
+    * ``rhs_kin(theta, y, k)`` and ``rates_kin(theta, y, k)`` -- the mass-action
+      part over the KINETIC steps only, built by `_compile_kinetic_part`;
+    * ``S_eq`` -- (n_ads, n_eq) net adsorbate stoichiometry of each equilibrated
+      step, so the coverage balance is ``dtheta/dt = rhs_kin + S_eq @ r_eq`` with
+      ``r_eq`` the unknown net rates;
+    * ``constraint(theta, y, k)`` -- (n_eq,) the equilibrium relations, zero on
+      the quasi-equilibrium manifold.
+
+    **Quasi-equilibrium is an algebraic constraint, not a rate law.** In the
+    limit k_i, k_-i -> inf at fixed K_i = k_i/k_-i the step's net rate is
+    finite but no longer a function of the state: it is whatever the slow
+    steps require to keep ``K_i * Pf_i(theta, y) = Pr_i(theta, y)`` true, where
+    Pf and Pr are the mass-action products WITHOUT their constants. That is the
+    Michaelis-Menten limit (Transtrum & Qiu 2016) and the species-pooling
+    reduction of Radulescu et al. 2012, stated as a DAE: the rate is a Lagrange
+    multiplier, the relation is the constraint, and with the site balance held
+    by construction the system is index one whenever the equilibrated steps are
+    stoichiometrically independent.
+
+    The constraint is NORMALISED by ``1 + K``: ``(K Pf - Pr) / (1 + K)`` is
+    bounded by ``max(Pf, Pr) <= 1`` for every K, so the backward-Euler
+    certificate `resnorm` -- the max-abs residual over coverage rows AND
+    constraint rows -- stays in coverage units and `NEWTON_ADMISSIBLE` means
+    what it always meant. Without it a K of 1e10 would put the constraint row
+    ten decades above the coverage rows and every solve would read as
+    unconverged. The normaliser is numerical, not physical.
+    """
+    from .mechanism import require_kinetic_steps  # noqa: F401  (the sibling refusal)
+
+    positions = mech.equilibrated_steps
+    if not positions:
+        raise ValueError(f"{mech.spec_id} has no equilibrated step; use compile_rhs")
+    kinetic = [s for i, s in enumerate(mech.steps) if i not in positions]
+    equilibrated = [mech.steps[i] for i in positions]
+    rhs_kin, rates_kin = _compile_kinetic_part(mech, kinetic)
+
+    n_ads = len(mech.adsorbates)
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+
+    S = np.zeros((n_ads, len(equilibrated)))
+    for col, step in enumerate(equilibrated):
+        for idx, stoich in step["reactants"].items():
+            S[idx, col] -= stoich
+        for idx, stoich in step["products"].items():
+            S[idx, col] += stoich
+    # Dependent fast steps (a full cycle equilibrated) leave one multiplier
+    # undetermined -- the augmented Jacobian is structurally singular, and the
+    # equilibrium constants are not independent either (one is the product of
+    # the others). Refuse rather than let Newton find a spurious root.
+    rank = int(np.linalg.matrix_rank(S)) if S.size else 0
+    if rank < len(equilibrated):
+        raise ValueError(
+            f"{mech.spec_id}: the equilibrated steps "
+            f"{[s['name'] for s in equilibrated]} are stoichiometrically dependent "
+            f"(rank {rank} of {len(equilibrated)}); equilibrating a closed cycle "
+            "leaves a multiplier undetermined and its constants are not "
+            "independent. Equilibrate a spanning subset.")
+
+    def constraint(theta, y, k):
+        theta_v = 1.0 - jnp.sum(theta)
+        out = []
+        for step in equilibrated:
+            K = k[step["equilibrium_index"]]
+            pf = 1.0
+            for idx, stoich in step["reactants"].items():
+                pf = pf * theta[idx] ** stoich
+            pf = pf * theta_v ** step["sites_left"]
+            if step["gas_reactant"] is not None:
+                pf = pf * y[gas_index[step["gas_reactant"]]]
+            pr = 1.0
+            for idx, stoich in step["products"].items():
+                pr = pr * theta[idx] ** stoich
+            pr = pr * theta_v ** step["sites_right"]
+            if step["gas_product"] is not None:
+                pr = pr * y[gas_index[step["gas_product"]]]
+            out.append((K * pf - pr) / (1.0 + K))
+        return jnp.stack(out)
+
+    # Index one at the clean surface, where every fit starts: the augmented
+    # Jacobian [[I - dt J_kin, -S], [dg/dtheta, 0]] is nonsingular as dt -> 0
+    # exactly when the Schur block (dg/dtheta) @ S is. A step whose constraint
+    # has ZERO gradient on the clean surface -- both sides squared coverages,
+    # `2 A* <=> 2 B*` -- cannot be started by Newton from there, and refusing at
+    # compile time names it instead of letting the first step return a
+    # non-solution with a loud certificate and no explanation.
+    theta0 = jnp.zeros(n_ads)
+    k_unit = jnp.ones(mech.n_slots)
+    y_unit = jnp.ones(len(mech.gas))
+    schur = np.asarray(jax.jacfwd(constraint)(theta0, y_unit, k_unit)) @ S
+    if int(np.linalg.matrix_rank(schur)) < len(equilibrated):
+        raise ValueError(
+            f"{mech.spec_id}: the equilibrium constraints of "
+            f"{[s['name'] for s in equilibrated]} are singular on the clean surface "
+            "(the DAE is not index one there), so the integrator cannot start from "
+            "the surface every fit starts from")
+
+    return rhs_kin, rates_kin, jnp.asarray(S), constraint
 
 
 #: The two-phase Newton budget, fixed rather than a convergence loop so the
@@ -153,6 +472,93 @@ NEWTON_BUDGETS = {
     "backward-euler-damped-20x20": (20, 20),
 }
 
+#: The higher-order gradientless solvers (PI, 2026-09-29; measured in LESSONS
+#: 59). Each is a different computation under its own hashed name.
+#:
+#: `sdirk2-damped-20x40`: Alexander's two-stage SDIRK (L-stable, stiffly
+#: accurate, second order), each stage the backward-Euler step's own Newton
+#: solve, so every algebraic path (lumped, quasi-steady, equilibrated) carries
+#: over. Against an error-controlled reference on B29's measured forcing it is
+#: off by 0.08 residual sigma at the data grid where backward Euler is off by
+#: 0.91. The budget is 20 projected + 40 polish iterations, not backward Euler's
+#: 20 + 20: the second stage starts from an EXTRAPOLATED point, and at the joint
+#: CO2* child's refit endpoint 20 + 20 left a stage at 1.25e-4 where 20 + 30 and
+#: above reach 1.4e-7 (2026-09-29). A step whose stages still miss the
+#: admissibility certificate, or leave the simplex, is retaken by backward Euler
+#: (`_scan_sdirk2`), so this solver never certifies worse than backward Euler.
+#:
+#: `kvaerno3-diffrax-rtol1e-3`: diffrax's Kvaerno3 (L-stable ESDIRK with an
+#: embedded error estimate) under a PID controller at rtol 1e-3, forward-mode
+#: derivatives. 0.07 sigma, backward Euler's residual cost, a 2.6x faster
+#: Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
+#: ODEs, and an equilibrated extent or a scaled coverage is an algebraic unknown.
+SDIRK2_SOLVER = "sdirk2-damped-20x40"
+KVAERNO3_SOLVER = "kvaerno3-diffrax-rtol1e-3"
+KVAERNO3_RTOL = 1e-3
+SDIRK2_GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
+#: How far outside the simplex an SDIRK2 step may land before it is retaken by
+#: backward Euler: rounding, not chemistry.
+SDIRK2_SIMPLEX_TOL = 1e-9
+MARCHING_SOLVERS = tuple(NEWTON_BUDGETS) + (SDIRK2_SOLVER, KVAERNO3_SOLVER)
+
+
+def _budget(solver):
+    if solver in NEWTON_BUDGETS:
+        return NEWTON_BUDGETS[solver]
+    if solver == SDIRK2_SOLVER:
+        return (20, 40)
+    raise ValueError(f"unknown gradientless solver {solver!r}; expected one of {list(MARCHING_SOLVERS)}")
+
+
+def _scan_sdirk2(call, state0, aux0, y, k, dt):
+    """March a stage solver `call(state, aux, y, k, c) -> (state, aux, res)` --
+    the root of x - state - c f(x) -- as Alexander's SDIRK2.
+
+    Stage 1 solves at t + gamma h; stage 2 starts from
+    a2 = y_n + ((1 - gamma)/gamma)(Y1 - y_n), which is y_n + (1 - gamma) h f(Y1)
+    written through the stage identity so the stiff rate is never evaluated
+    explicitly (TR-BDF2's trapezoid stage does evaluate it, from the old state,
+    and on a non-equilibrated surface that sent its stage to an unphysical root:
+    ~12 sigma, LESSONS 59). The FIRST step is a backward-Euler step: from a clean
+    surface stage 2's starting point extrapolates outside the simplex. The forcing
+    at t + gamma h is the linear interpolant of the grid samples.
+
+    A step whose result leaves the simplex, or whose stages miss the
+    admissibility certificate, is retaken as a backward-Euler step (order
+    reduction where the second-order step fails): the second stage starts from
+    an extrapolated point and is the harder solve, so without the retake this
+    scheme could certify WORSE than backward Euler on the same trajectory. No implicit Runge-Kutta method above
+    first order preserves positivity at every step size (Bolley & Crouzeix 1978),
+    and SDIRK2 does not: on an instantaneous square-wave front at saturating
+    constants its second stage converged to a root with theta_O = -0.007 and
+    theta_CO2* = -0.015 (2026-09-29), a solution of the scheme and not of the
+    chemistry. On B29's measured feed no step leaves the simplex (0 of 5179 rows
+    at the 186 C optimum), so the fallback costs nothing where the data lives."""
+    g = SDIRK2_GAMMA
+    extra = (1.0 - g) / g
+
+    def body(carry, pair):
+        state, aux, worst, first = carry
+        y0, y1 = pair
+
+        def be(_):
+            return call(state, aux, y1, k, dt)
+
+        def two(_):
+            s1, a1, r1 = call(state, aux, y0 + g * (y1 - y0), k, g * dt)
+            s2, a2, r2 = call(state + extra * (s1 - state), a1, y1, k, g * dt)
+            res = jnp.maximum(r1, r2)
+            inside = (jnp.min(s2) >= -SDIRK2_SIMPLEX_TOL) & (1.0 - jnp.sum(s2) >= -SDIRK2_SIMPLEX_TOL)
+            good = inside & (res <= NEWTON_ADMISSIBLE)
+            return jax.lax.cond(good, lambda _: (s2, a2, res), be, None)
+
+        nxt, naux, res = jax.lax.cond(first, be, two, None)
+        return (nxt, naux, jnp.maximum(worst, res), False), (nxt, naux)
+
+    (_, _, worst, _), (states, auxes) = jax.lax.scan(
+        body, (state0, aux0, 0.0, True), (y[:-1], y[1:]))
+    return states, auxes, worst
+
 #: The AXIAL bed's budget, pinned to what its own solver name denotes.
 #:
 #: `axial.py` calls `_make_step` for its node-local surface solve, and until
@@ -186,16 +592,27 @@ NEWTON_BUDGETS = {
 #: budgets; what they are not entitled to is sharing a mutable global.
 AXIAL_NEWTON_BUDGET = (6, 6)
 
-#: The default is the converged one. The 6x6 value is RETAINED and named so
+#: The converged backward-Euler budget. The 6x6 value is RETAINED and named so
 #: every artifact minted before 2026-09-04 stays reproducible -- that is what a
 #: solver id is for, and deleting it would strand them.
-DEFAULT_SOLVER = "backward-euler-damped-20x20"
+BACKWARD_EULER_SOLVER = "backward-euler-damped-20x20"
+
+#: The default is SDIRK2 since 2026-09-29 (PI: "accuracy has been a repeated
+#: footgun in this whole project"). Backward Euler is first order, and on B29's
+#: measured feed its error at the switching fronts is 0.91 of the residual sigma
+#: -- a model-form error of the integrator's making that the fit absorbs into the
+#: constants; SDIRK2 at the same grid is 0.08 sigma for twice the cost (LESSONS 59).
+#: Kvaerno3 is as accurate and faster per Jacobian, but its adaptive step
+#: selection makes the objective non-smooth at its tolerance: on the end-to-end
+#: B29 fit the guards found 6 of 9 columns unusable and optimality stalled at
+#: 1e-5, where SDIRK2 kept every column at 8e-9. So it stays a named alternative.
+DEFAULT_SOLVER = SDIRK2_SOLVER
 
 #: The worst backward-Euler residual a trajectory may carry and still be read as
 #: a solution. Matches the threshold the axial/PSU chain already gates on.
 NEWTON_ADMISSIBLE = 1e-6
 
-N_PROJECTED, N_POLISH = NEWTON_BUDGETS[DEFAULT_SOLVER]
+N_PROJECTED, N_POLISH = NEWTON_BUDGETS[BACKWARD_EULER_SOLVER]
 
 #: Kept for metadata: the total implicit-solve budget per step.
 N_NEWTON = N_PROJECTED + N_POLISH
@@ -314,6 +731,96 @@ def _project(theta):
     return jnp.where(total > 1.0, theta / total, theta)
 
 
+#: The vacancy the DAE predictor keeps: the projected guess is scaled onto
+#: ``sum theta <= 1 - margin`` rather than onto the simplex edge. Measured
+#: 2026-09-29 on the reversible-full spec with S2 and S3 equilibrated from a
+#: clean surface at k1 = 10^6.6: the explicit predictor puts 2800 monolayers
+#: of CO* on the surface, `_project` rescales that onto theta_v = 0 EXACTLY,
+#: and on that edge the S3 row (K3 theta_O2* theta_v - theta_O^2) has no
+#: derivative in any unknown -- every factor of both sides is zero -- so the
+#: first Newton Jacobian is singular and the trajectory is NaN from step 1 at
+#: every K3 tried (1e-12.6 to 1e2). One part in a thousand of vacancy at the
+#: guess is enough for Newton; the polish phase is unprojected and the root it
+#: converges to is the same, so this changes where a solve STARTS and never
+#: what it means. Mass-action steps keep `_project`, bit for bit.
+DAE_VACANCY_MARGIN = 1e-3
+
+
+def _project_dae(theta):
+    """`_project` with a positive vacancy: the DAE predictor's globalisation."""
+    theta = jnp.clip(theta, 0.0, 1.0)
+    total = jnp.sum(theta)
+    cap = 1.0 - DAE_VACANCY_MARGIN
+    return jnp.where(total > cap, theta * (cap / total), theta)
+
+
+def _project_augmented(x, n_ads):
+    """`_project_dae` on the coverage rows; the extents clipped to one monolayer.
+
+    An extent is ``dt * rate`` of an equilibrated step -- how much of a site's
+    worth moved through it in one step -- so no honest value exceeds one in
+    magnitude. Globalisation only, exactly as `_project`.
+    """
+    theta = _project_dae(x[:n_ads])
+    xi = jnp.clip(x[n_ads:], -1.0, 1.0)
+    return jnp.concatenate([theta, xi])
+
+
+def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None):
+    """One backward-Euler step of the index-1 DAE. Same Newton, more unknowns.
+
+    Unknowns are ``x = [theta_next, xi]`` with ``xi_e = dt * r_e`` the EXTENT of
+    each equilibrated step over the step (O(coverage), so `TRUST_RADIUS` and
+    the projection mean the same thing on every row). Rows are the coverage
+    balance -- every species keeps its row, with the equilibrated steps'
+    contribution ``S_eq @ xi`` -- and one constraint row per equilibrated step.
+    The system is square, so `custom_root` and its implicit-function-theorem
+    tangent are used unchanged; the tangent solve is on the augmented Jacobian.
+
+    The extent of the PREVIOUS step seeds the predictor: on a slowly varying
+    forcing the multiplier barely moves, and the projected phase does the rest.
+    A clean surface is not on the equilibrium manifold; backward Euler's first
+    step resolves that (it is L-stable, the algebraic variable jumps), and the
+    certificate says whether it converged.
+
+    Returns ``(theta_next, xi_next, resnorm)``.
+    """
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+
+    def _step(theta, xi, y1, k, dt):
+        theta_guess = _project_dae(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
+        guess = jnp.concatenate([theta_guess, xi])
+
+        def residual(x):
+            th, ext = x[:n_ads], x[n_ads:]
+            balance = th - theta - dt * rhs_kin(th, y1, k) - S_eq @ ext
+            return jnp.concatenate([balance, constraint(th, y1, k)])
+
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
+
+            def projected(x, _):
+                return _project_augmented(x - jnp.linalg.solve(jac(x), f(x)), n_ads), None
+
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            return x
+
+        def tangent_solve(g, y):
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(y)), y)
+
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        resnorm = jax.lax.stop_gradient(jnp.max(jnp.abs(residual(x))))
+        return x[:n_ads], x[n_ads:], resnorm
+
+    return _step
+
+
 def compile_integrator(mech, solver=DEFAULT_SOLVER):
     """Compile ``(integrate, production)`` for one mechanism.
 
@@ -328,22 +835,63 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     rate of one gas species, summed over every step that releases or consumes it.
     Derived from the mechanism rather than hard-coded to one step, so a mechanism
     with two CO2-producing routes is handled without touching this file.
+
+    A mechanism with quasi-equilibrated steps takes the DAE path
+    (`compile_dae_rhs`, `_make_dae_step`) under the SAME solver name: the
+    Newton budget is what the name denotes, and the algebraic rows are a
+    property of the mechanism, hashed through its specification. For a
+    mechanism without such steps this function is what it was, bit for bit.
     """
-    dtheta_dt, rates = compile_rhs(mech)
-    step_fn = _make_step(dtheta_dt, NEWTON_BUDGETS[solver])
+    if solver == KVAERNO3_SOLVER:
+        return _compile_kvaerno3_integrator(mech)
+    if mech.quasi_steady:
+        return _compile_quasi_steady_integrator(mech, solver)
+    lumped = any(s["rate_sites"] < 0 for s in mech.steps)
+    if mech.equilibrated_steps and lumped:
+        raise ValueError(
+            f"{mech.spec_id} carries both an equilibrated step and a lumped step; the "
+            "cleared-denominator DAE that combines them is a named follow-up. Lump "
+            "after the last equilibration, or equilibrate before the lump.")
+    if mech.equilibrated_steps:
+        return _compile_dae_integrator(mech, solver)
+    if lumped:
+        dtheta_dt, rates, dtheta_dt_at = compile_rational_rhs(mech)
+        step_fn = _make_rational_step(dtheta_dt, dtheta_dt_at, len(mech.adsorbates),
+                                      _budget(solver))
+    else:
+        dtheta_dt, rates = compile_rhs(mech)
+        step_fn = _make_step(dtheta_dt, _budget(solver))
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
-    @jax.jit
-    def integrate(k, y, dt, theta0):
-        def body(carry, y1):
-            theta, worst = carry
-            nxt, res = step_fn(theta, y1, k, dt)
-            return (nxt, jnp.maximum(worst, res)), nxt
+    if solver == SDIRK2_SOLVER:
+        def call(state, aux, yv, k, c):
+            nxt, res = step_fn(state, yv, k, c)
+            return nxt, aux, res
 
-        (_, worst), traj = jax.lax.scan(body, (theta0, 0.0), y[1:])
-        return jnp.vstack([theta0[None, :], traj]), worst
+        @jax.jit
+        def integrate(k, y, dt, theta0):
+            traj, _aux, worst = _scan_sdirk2(call, theta0, jnp.zeros(0), y, k, dt)
+            return jnp.vstack([theta0[None, :], traj]), worst
+    else:
+        @jax.jit
+        def integrate(k, y, dt, theta0):
+            def body(carry, y1):
+                theta, worst = carry
+                nxt, res = step_fn(theta, y1, k, dt)
+                return (nxt, jnp.maximum(worst, res)), nxt
+
+            (_, worst), traj = jax.lax.scan(body, (theta0, 0.0), y[1:])
+            return jnp.vstack([theta0[None, :], traj]), worst
+
+    # ONE compiled program per observed species. Until 2026-09-29 this built a
+    # fresh `jax.jit` on every call, so every residual evaluation re-traced and
+    # re-compiled the whole integration: 137 XLA compiles and 17.5 of 46 s of a
+    # short per-temperature fit (profiled). Same computation, compiled once.
+    _compiled = {}
 
     def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
         if species not in gas_index:
             raise ValueError(f"{species!r} is not a gas species of this mechanism "
                              f"{list(mech.gas)}")
@@ -368,10 +916,475 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
             r = jax.vmap(at)(traj, y)
             return r @ coeff
 
+        _compiled[species] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
 
+
+def _production_coefficients(mech, species):
+    """Net stoichiometric coefficient of one gas species in each step."""
+    if species not in mech.gas:
+        raise ValueError(f"{species!r} is not a gas species of this mechanism "
+                         f"{list(mech.gas)}")
+    coeffs = []
+    for step in mech.steps:
+        c = 0
+        if step["gas_product"] == species:
+            c += 1
+        if step["gas_reactant"] == species:
+            c -= 1
+        coeffs.append(float(c))
+    return jnp.asarray(coeffs)
+
+
+def _compile_dae_integrator(mech, solver):
+    """`compile_integrator` for a mechanism with equilibrated steps.
+
+    Same returned API. `integrate` carries the extents through the scan and
+    drops them; `production` keeps them, because for an equilibrated step the
+    multiplier IS the rate -- there is no rate law to evaluate on the
+    trajectory afterwards. Rates are assembled in specification order so
+    `production`'s stoichiometric sum is the same sum as on the plain path.
+
+    Row 0 of the extents is zero by convention: no step has been taken, and on
+    a surface that is off the manifold the instantaneous rate of a fast step is
+    not defined. A fit never reads the first sample of a run for that reason.
+    """
+    rhs_kin, rates_kin, S_eq, constraint = compile_dae_rhs(mech)
+    n_ads = len(mech.adsorbates)
+    n_eq = len(mech.equilibrated_steps)
+    step_fn = _make_dae_step(rhs_kin, S_eq, constraint, n_ads, _budget(solver))
+    kinetic_positions = [i for i in range(len(mech.steps)) if i not in mech.equilibrated_steps]
+    order = np.argsort(list(kinetic_positions) + list(mech.equilibrated_steps))
+    sdirk = solver == SDIRK2_SOLVER
+
+    @jax.jit
+    def integrate_full(k, y, dt, theta0):
+        """(trajectory, equilibrated RATES, certificate). Backward Euler's extent
+        over a step is dt times the rate; an SDIRK2 stage's is c times the rate at
+        the stage, with c = dt on the first (backward-Euler) step and gamma dt
+        after, so the stage solve is wrapped to carry the RATE -- the scheme is
+        stiffly accurate, so the last stage's rate is the rate at the new point."""
+        if sdirk:
+            def call(state, rate, yv, k, c):
+                nxt, nxi, res = step_fn(state, rate * c, yv, k, c)
+                return nxt, nxi / c, res
+
+            traj, r_eq, worst = _scan_sdirk2(call, theta0, jnp.zeros(n_eq), y, k, dt)
+        else:
+            def body(carry, y1):
+                theta, xi, worst = carry
+                nxt, nxi, res = step_fn(theta, xi, y1, k, dt)
+                return (nxt, nxi, jnp.maximum(worst, res)), (nxt, nxi)
+
+            (_, _, worst), (traj, extents) = jax.lax.scan(
+                body, (theta0, jnp.zeros(n_eq), 0.0), y[1:])
+            r_eq = extents / dt
+        traj = jnp.vstack([theta0[None, :], traj])
+        r_eq = jnp.vstack([jnp.zeros((1, n_eq)), r_eq])
+        return traj, r_eq, worst
+
+    @jax.jit
+    def integrate(k, y, dt, theta0):
+        traj, _extents, worst = integrate_full(k, y, dt, theta0)
+        return traj, worst
+
+    # ONE compiled program per observed species. Until 2026-09-29 this built a
+    # fresh `jax.jit` on every call, so every residual evaluation re-traced and
+    # re-compiled the whole integration: 137 XLA compiles and 17.5 of 46 s of a
+    # short per-temperature fit (profiled). Same computation, compiled once.
+    _compiled = {}
+
+    def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
+        coeff = _production_coefficients(mech, species)
+
+        @jax.jit
+        def _run(k, y, dt, theta0):
+            traj, r_eq, _worst = integrate_full(k, y, dt, theta0)
+
+            def at(theta, y1):
+                return rates_kin(theta, y1, k)
+
+            r_kin = jax.vmap(at)(traj, y)
+            r_all = jnp.concatenate([r_kin, r_eq], axis=1)[:, order]
+            return r_all @ coeff
+
+        _compiled[species] = _run
+        return _run(k, y, dt, theta0)
+
+    return integrate, production
+
+
+# ------------------------------------------------ quasi-steady species
+
+#: The clip of ln w in the globalisation phase. A scaled coverage is measured
+#: in the units of its reference term, so its magnitude is set by that
+#: constant, not by the physics: with a derived reverse of 1e-13 as the unit
+#: (CO2* on a joint fit, 2026-09-29) w sits near e^-40, and the vacancy's floor
+#: of -34.5 clipped the solve off its root on the first step (certificate
+#: 1e-2). The range only stops a projected iterate from overflowing exp.
+LOG_SCALED_FLOOR = -230.0
+LOG_SCALED_CEIL = 230.0
+
+#: The largest move of any log unknown (ln w, ln theta_v) in one GLOBALISING
+#: Newton iteration. Where w is small its rows are flat in ln w, and an
+#: unlimited step sent ln w from 0 to 208 on the first step of a joint CO2*
+#: child (2026-09-29), after which every rate was 1e89. Three e-folds per
+#: iteration is a trust region in log coordinates; the unprojected polish phase
+#: is untouched, so it changes where a solve goes, never what it converges to.
+LOG_STEP_LIMIT = 3.0
+
+#: Newton iterations on the algebraic rows alone (coverages held at the
+#: predictor) that seed ln w before the full solve. In w, not ln w: for a row
+#: linear in w (every vacancy-limit row with single-site adsorption) one
+#: iteration is exact, where Newton in ln w walks one e-fold per iteration.
+N_QSS_GUESS = 12
+
+
+def compile_quasi_steady_rhs(mech):
+    """Rates for a mechanism with quasi-steady species (`mechanism.quasi_steady`).
+
+    In the limit a species X has coverage zero and a SCALED coverage w_X is an
+    unknown: each rate term carrying theta_X^p reads w_X^p instead, with its
+    constant already divided by the reference's (the specification carries k /
+    k_ref^p), and the reference term reads its constant as 1. For the vacancy
+    the remaining coverages sum to one exactly -- the saturated surface -- and
+    no term reads 1 - sum(theta); for an adsorbate X the vacancy is the
+    remainder of the others, since theta_X is zero.
+
+    Returns ``(rates, dtheta_full, states, q_rows, q_vac)``: ``rates(theta_s, w,
+    y, k)`` per step in specification order; ``dtheta_full`` the stoichiometric
+    sum over EVERY adsorbate (the quasi-steady ones' entries are their
+    algebraic balances); ``states`` the indices of the adsorbates that remain
+    states; ``q_rows`` maps a quasi-steady adsorbate's index to its position in
+    w; ``q_vac`` the vacancy's position in w, or None.
+    """
+    if not mech.quasi_steady:
+        raise ValueError(f"{mech.spec_id} declares no quasi-steady species; use compile_rhs")
+    if mech.equilibrated_steps:
+        raise ValueError(f"{mech.spec_id}: quasi-steady species beside equilibrated steps are "
+                         "a named follow-up")
+    n_ads = len(mech.adsorbates)
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+    q_rows = {q["index"]: j for j, q in enumerate(mech.quasi_steady) if q["index"] is not None}
+    q_vac = next((j for j, q in enumerate(mech.quasi_steady) if q["index"] is None), None)
+    states = [a for a in range(n_ads) if a not in q_rows]
+    position = {a: j for j, a in enumerate(states)}
+    for step in mech.steps:
+        for e in (step["sites_left"], step["sites_right"], step["rate_sites"],
+                  *step["reactants"].values(), *step["products"].values()):
+            if float(e) != int(e):
+                raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
+
+    def term(step, direction, theta_s, w, y, k, theta_v=None):
+        if direction == "forward":
+            value = 1.0 if step["forward_unit"] else k[step["forward_index"]]
+            species, sites, gas = step["reactants"], step["rate_sites"], step["gas_reactant"]
+        else:
+            value = 1.0 if step["reverse_unit"] else k[step["reverse_index"]]
+            species, sites, gas = step["products"], step["sites_right"], step["gas_product"]
+        for idx, stoich in species.items():
+            if idx in q_rows:
+                value = value * w[q_rows[idx]] ** stoich
+            else:
+                value = value * theta_s[position[idx]] ** stoich
+        if sites:
+            if q_vac is not None:
+                value = value * w[q_vac] ** sites
+            else:
+                vac = (1.0 - jnp.sum(theta_s)) if theta_v is None else theta_v
+                value = value * vac ** sites
+        if gas is not None:
+            value = value * y[gas_index[gas]]
+        return value
+
+    def rates(theta_s, w, y, k, theta_v=None):
+        out = []
+        for step in mech.steps:
+            net = term(step, "forward", theta_s, w, y, k, theta_v)
+            if step["reversible"]:
+                net = net - term(step, "reverse", theta_s, w, y, k, theta_v)
+            out.append(net)
+        return jnp.stack(out)
+
+    def dtheta_full(theta_s, w, y, k, theta_v=None):
+        r = rates(theta_s, w, y, k, theta_v)
+        d = jnp.zeros(n_ads)
+        for j, step in enumerate(mech.steps):
+            for idx, stoich in step["reactants"].items():
+                d = d.at[idx].add(-stoich * r[j])
+            for idx, stoich in step["products"].items():
+                d = d.at[idx].add(stoich * r[j])
+        return d
+
+    return rates, dtheta_full, states, q_rows, q_vac
+
+
+def _make_quasi_steady_step(parts, n_q, budget=None):
+    """One backward-Euler step with the quasi-steady species' ln w as unknowns.
+
+    Unknowns ``x = [theta_s, z]``, z = ln w (positive by construction, the
+    fragile 52 rule for a quantity that must stay positive). Rows: the
+    backward-Euler balance of every remaining adsorbate; for each quasi-steady
+    ADSORBATE its balance times dt (an extent, so the certificate reads in
+    coverage units); for the vacancy the site balance sum(theta_s) - 1. These
+    are exactly the parent's backward-Euler equations in the limit: the
+    parent's balance of X reads theta_X' - theta_X - dt f_X = 0 with both
+    coverages O(1/lambda), which leaves dt f_X(w) = 0, and its site balance
+    loses the vacancy. So the child is the limit of the parent's DISCRETE
+    step, not only of its ODE -- which is what the limit tests measure.
+
+    Where the vacancy is NOT quasi-steady it is carried too, as one more
+    unknown z_v = ln theta_v with the site balance exp(z_v) + sum theta_s = 1
+    as a row (`_make_rational_step`'s trick). Measured 2026-09-29: vanishing O*
+    on the merged 186 C fit at its refit point (k1 at the 8.5 cap, a free
+    vacancy of ~1e-6) with the vacancy as a remainder gave a certificate of
+    6.5e62 -- every O* producer carries theta_v, and a remainder of order 1e-6
+    is where Newton on the coverages cannot resolve it. In log it is ordinary.
+
+    A clean surface is not on the manifold when the vacancy is quasi-steady
+    (the sum is zero, not one); backward Euler's first step fills it, the
+    discrete image of the instantaneous initial layer, and the certificate says
+    whether that solve converged.
+
+    The returned z carries ln theta_v last when it is an unknown; the caller
+    sizes its carry with `quasi_steady_carry`.
+    """
+    rates, dtheta_full, states, q_rows, q_vac = parts
+    n_s = len(states)
+    carry_vac = q_vac is None
+    q_species = sorted(q_rows, key=lambda a: q_rows[a])
+    n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+    idx = jnp.asarray(states)
+
+    def algebraic(theta_s, theta_prev, w, theta_v, y1, k, dt):
+        d = dtheta_full(theta_s, w, y1, k, theta_v)
+        out = [None] * n_q
+        for a in q_species:
+            out[q_rows[a]] = dt * d[a]
+        if q_vac is not None:
+            # with the coverages held, the SUM of the balance rows under the
+            # site balance: 1 - sum(theta_prev) - dt sum(f_s) = 0
+            out[q_vac] = 1.0 - jnp.sum(theta_prev) - dt * jnp.sum(d[idx])
+        return jnp.stack(out)
+
+    def _step(theta_s, z, y1, k, dt):
+        w_prev = jnp.exp(z[:n_q])
+        v_prev = jnp.exp(z[n_q]) if carry_vac else None
+        pred = theta_s + dt * dtheta_full(theta_s, w_prev, y1, k, v_prev)[idx]
+        if q_vac is not None:
+            pred = jnp.clip(pred, 0.0, 1.0)
+            total = jnp.sum(pred)
+            pred = jnp.where(total > 0.0, pred / jnp.where(total > 0.0, total, 1.0),
+                             jnp.full(n_s, 1.0 / n_s))
+            v_guess = None
+        else:
+            # the DAE's margin at the guess only; the solve carries ln theta_v
+            pred = _project_dae(pred)
+            v_guess = jnp.maximum(1.0 - jnp.sum(pred), jnp.exp(LOG_VACANCY_FLOOR))
+
+        def seed(w, _):
+            g = algebraic(pred, theta_s, w, v_guess, y1, k, dt)
+            jac = jax.jacfwd(lambda v: algebraic(pred, theta_s, v, v_guess, y1, k, dt))(w)
+            delta = jnp.linalg.solve(jac, g)
+            nxt = jnp.clip(w - delta, 0.1 * w, 1e3 * w)
+            return jnp.where(jnp.isfinite(nxt), nxt, w), None
+
+        w_guess, _ = jax.lax.scan(seed, w_prev, None, length=N_QSS_GUESS)
+        z_guess = jnp.log(jnp.maximum(w_guess, jnp.exp(LOG_SCALED_FLOOR)))
+        parts_guess = [pred, z_guess]
+        if carry_vac:
+            parts_guess.append(jnp.log(v_guess)[None])
+        guess = jnp.concatenate(parts_guess)
+
+        def residual(x):
+            th, zz = x[:n_s], x[n_s:n_s + n_q]
+            w = jnp.exp(zz)
+            theta_v = jnp.exp(x[n_s + n_q]) if carry_vac else None
+            d = dtheta_full(th, w, y1, k, theta_v)
+            balance = th - theta_s - dt * d[idx]
+            rows = [None] * n_q
+            for a in q_species:
+                rows[q_rows[a]] = dt * d[a]
+            if q_vac is not None:
+                rows[q_vac] = jnp.sum(th) - 1.0
+            out = [balance, jnp.stack(rows)]
+            if carry_vac:
+                out.append((theta_v + jnp.sum(th) - 1.0)[None])
+            return jnp.concatenate(out)
+
+        def project(x):
+            parts = [_project(x[:n_s]), jnp.clip(x[n_s:n_s + n_q], LOG_SCALED_FLOOR, LOG_SCALED_CEIL)]
+            if carry_vac:
+                parts.append(jnp.clip(x[n_s + n_q:], LOG_VACANCY_FLOOR, 0.0))
+            return jnp.concatenate(parts)
+
+        def solve(f, x0):
+            jac = jax.jacfwd(f)
+
+            def projected(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                step = step.at[n_s:].set(jnp.clip(step[n_s:], -LOG_STEP_LIMIT, LOG_STEP_LIMIT))
+                return project(x - step), None
+
+            def polish(x, _):
+                step = jnp.linalg.solve(jac(x), f(x))
+                damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
+                return x - damp * step, None
+
+            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
+            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            return x
+
+        def tangent_solve(g, yv):
+            return jnp.linalg.solve(jax.jacfwd(g)(jnp.zeros_like(yv)), yv)
+
+        x = jax.lax.custom_root(residual, guess, solve, tangent_solve)
+        resnorm = jax.lax.stop_gradient(jnp.max(jnp.abs(residual(x))))
+        return x[:n_s], x[n_s:], resnorm
+
+    return _step
+
+
+def _compile_quasi_steady_integrator(mech, solver):
+    """`compile_integrator` for a mechanism with quasi-steady species.
+
+    Same returned API. The trajectory has every adsorbate's column, the
+    quasi-steady ones identically zero; `production` reads the rates on the
+    carried ln w, because a term through a vanished species has no value on
+    the coverages alone. Row 0 reads w at the floor: on a clean surface every
+    rate is zero, as it is in the parent.
+    """
+    parts = compile_quasi_steady_rhs(mech)
+    rates, _dtheta_full, states, _q_rows, _q_vac = parts
+    n_ads = len(mech.adsorbates)
+    n_q = len(mech.quasi_steady)
+    step_fn = _make_quasi_steady_step(parts, n_q, _budget(solver))
+    idx = jnp.asarray(states)
+    n_z = n_q + (1 if _q_vac is None else 0)
+
+    @jax.jit
+    def integrate_full(k, y, dt, theta0):
+        th0 = theta0[idx]
+
+        def body(carry, y1):
+            theta_s, z, worst = carry
+            nxt, nz, res = step_fn(theta_s, z, y1, k, dt)
+            return (nxt, nz, jnp.maximum(worst, res)), (nxt, nz)
+
+        # ln w starts at 0 (a predictor seed only); a carried ln theta_v starts
+        # at ln(1 - sum theta0), the clean surface's vacancy.
+        z0 = jnp.zeros(n_z)
+        if n_z > n_q:
+            z0 = z0.at[n_q].set(jnp.log(jnp.maximum(1.0 - jnp.sum(th0), jnp.exp(LOG_VACANCY_FLOOR))))
+        if solver == SDIRK2_SOLVER:
+            traj_s, zs, worst = _scan_sdirk2(step_fn, th0, z0, y, k, dt)
+        else:
+            (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, z0, 0.0), y[1:])
+        traj_s = jnp.vstack([th0[None, :], traj_s])
+        # w is ZERO on a clean surface (exp(-inf)): every rate through a
+        # vanished species vanishes there, as in the parent. A finite floor
+        # here times a scaled constant of 1e17 read as a spurious rate.
+        row0 = jnp.full((1, n_z), -jnp.inf)
+        if n_z > n_q:
+            row0 = row0.at[0, n_q].set(z0[n_q])
+        zs = jnp.vstack([row0, zs])
+        traj = jnp.zeros((traj_s.shape[0], n_ads)).at[:, idx].set(traj_s)
+        return traj, traj_s, zs, worst
+
+    @jax.jit
+    def integrate(k, y, dt, theta0):
+        traj, _s, _z, worst = integrate_full(k, y, dt, theta0)
+        return traj, worst
+
+    # ONE compiled program per observed species. Until 2026-09-29 this built a
+    # fresh `jax.jit` on every call, so every residual evaluation re-traced and
+    # re-compiled the whole integration: 137 XLA compiles and 17.5 of 46 s of a
+    # short per-temperature fit (profiled). Same computation, compiled once.
+    _compiled = {}
+
+    def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
+        coeff = _production_coefficients(mech, species)
+
+        @jax.jit
+        def _run(k, y, dt, theta0):
+            _traj, traj_s, zs, _worst = integrate_full(k, y, dt, theta0)
+            if n_z > n_q:
+                r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z[:n_q]), y1, k,
+                                                     jnp.exp(z[n_q])))(traj_s, zs, y)
+            else:
+                r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z), y1, k))(traj_s, zs, y)
+            return r @ coeff
+
+        _compiled[species] = _run
+        return _run(k, y, dt, theta0)
+
+    return integrate, production
+
+
+
+def _compile_kvaerno3_integrator(mech):
+    """`compile_integrator` on diffrax Kvaerno3 under a PID controller.
+
+    Same API. The forcing is the linear interpolant of the grid samples (the
+    backward-Euler step reads the right-hand sample; an error-controlled solver
+    needs a function of time). The certificate is 0 for a successful, finite
+    solve and +inf otherwise, so the fitters' 1e-6 gate reads it unchanged; an
+    error-controlled solver's rejected steps are cost, not failure (fragile 35),
+    and a failed stage solve can leave `sol.result` successful with NaN output
+    (fragile 38), hence the finiteness test. Forward-mode derivatives
+    (`diffrax.ForwardMode`), which is what every fitter here takes.
+    """
+    import diffrax
+
+    from .adaptive import _fail_soft
+
+    _fail_soft()
+    dtheta_dt, rates = compile_rhs(mech)          # refuses equilibrated, lumped, quasi-steady
+    n_ads = len(mech.adsorbates)
+    solver = diffrax.Kvaerno3()
+    controller = diffrax.PIDController(rtol=KVAERNO3_RTOL, atol=KVAERNO3_RTOL * 1e-3)
+
+    def _solve(k, y, dt, theta0):
+        times = jnp.arange(y.shape[0]) * dt
+
+        def forcing(t):
+            return jax.vmap(lambda col: jnp.interp(t, times, col), in_axes=1)(y)
+
+        term = diffrax.ODETerm(lambda t, th, args: dtheta_dt(th, forcing(t), args))
+        sol = diffrax.diffeqsolve(
+            term, solver, t0=0.0, t1=times[-1], dt0=dt * 1e-3, y0=theta0, args=k,
+            saveat=diffrax.SaveAt(ts=times), stepsize_controller=controller,
+            adjoint=diffrax.ForwardMode(), max_steps=400_000, throw=False)
+        ok = (sol.result == diffrax.RESULTS.successful) & jnp.isfinite(sol.ys).all()
+        return sol.ys, jnp.where(ok, 0.0, jnp.inf)
+
+    @jax.jit
+    def integrate(k, y, dt, theta0):
+        traj, cert = _solve(k, y, dt, theta0)
+        return traj, jax.lax.stop_gradient(cert)
+
+    _compiled = {}
+
+    def production(k, y, dt, theta0, species):
+        if species in _compiled:
+            return _compiled[species](k, y, dt, theta0)
+        coeff = _production_coefficients(mech, species)
+
+        @jax.jit
+        def _run(k, y, dt, theta0):
+            traj, _cert = _solve(k, y, dt, theta0)
+            return jax.vmap(lambda th, y1: rates(th, y1, k))(traj, y) @ coeff
+
+        _compiled[species] = _run
+        return _run(k, y, dt, theta0)
+
+    return integrate, production
 
 def clean_surface(mech):
     return jnp.zeros(len(mech.adsorbates))
@@ -395,6 +1408,19 @@ def verify_against_discopt(mech, k, temperature_K, *, segments=None,
     import discopt.mkm.numeric as num
 
     from . import mechanism as _mech
+
+    _mech.require_mass_action_rates(mech, "the discopt cross-check (verify_against_discopt)")
+    if mech.equilibrated_steps:
+        # discopt's evaluator sets kf = kr = 0 for an equilibrated step and
+        # imposes no relation (`numeric._reject_equilibrated`), so there is no
+        # independent reference to compare against. The DAE path's cross-check
+        # is the LIMIT test in tests/test_equilibrated.py: the parent mechanism
+        # at k_-i = 10^m, k_i = K 10^m, which discopt CAN integrate, converging
+        # to the child as m grows.
+        raise ValueError(
+            f"{mech.spec_id}: discopt cannot integrate quasi-equilibrated steps "
+            f"({[mech.steps[i]['name'] for i in mech.equilibrated_steps]}); verify "
+            "the DAE path against the parent mechanism's large-rate limit instead")
 
     # A free-length vector cannot drive a mechanism with derived slots: JAX
     # clips an out-of-bounds index instead of raising, so the closed step would

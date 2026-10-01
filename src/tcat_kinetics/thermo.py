@@ -346,12 +346,12 @@ def closure_map(mech, temperature_K: float, *,
     closure_steps = [s for s in mech.steps
                      if s.get("constraint")
                      and s["constraint"]["kind"] == "thermodynamic_closure"]
-    if not closure_steps:
+    if not closure_steps and not mech.derived_terms:
         return None
 
     source = " / ".join(
         sorted({s["constraint"].get("source") or "" for s in closure_steps}))
-    if SOURCE_TAG not in source:
+    if closure_steps and SOURCE_TAG not in source:
         raise ValueError(
             f"{mech.spec_id}: the thermodynamic_closure constraint names "
             f"{source!r} as its source, but this module computes from "
@@ -376,33 +376,52 @@ def closure_map(mech, temperature_K: float, *,
     #   A @ G_ads = -RT*ln10*(L @ x) - c
     # with x the free log10 constants, L the (fwd - rev) selector, and c the
     # gas free-energy and pressure-basis terms.
-    rows_a, rows_l, offsets_c, sigmas_c = [], [], [], []
+    rows_a, rows_l, offsets_c, sigmas_c, equation_steps = [], [], [], [], []
     for step in mech.steps:
-        if not step["reversible"] or step["reverse_index"] is None:
-            continue
-        if step["reverse_index"] >= n_free:
+        if step["equilibrium_index"] is not None and step["equilibrium_index"] < n_free:
+            # A quasi-equilibrated step with a FREE K: one equation, selector +1
+            # on the K slot (log10 K is the fitted quantity itself).
+            selector = np.zeros(n_free)
+            selector[step["equilibrium_index"]] = 1.0
+        elif (step["reversible"] and step["reverse_index"] is not None
+              and step["reverse_index"] < n_free):
+            # A species limit's REFERENCE term has no constant: it is the unit of
+            # the scaled coverage, log10 = 0 in the child's units. The scaled
+            # constants satisfy the same equations with the vanished species' free
+            # energy shifted by RT ln(lambda), which cancels around the cycle, so
+            # closure holds in the child's units unchanged (tcat-reduce vanish).
+            selector = np.zeros(n_free)
+            if step["forward_index"] is not None:
+                selector[step["forward_index"]] = 1.0
+            selector[step["reverse_index"]] = -1.0
+        elif (step["reversible"] and step["forward_index"] is not None and step["forward_index"] < n_free
+              and step["reverse_index"] is None and getattr(mech, "quasi_steady", None)
+              and not (step.get("constraint") and step["constraint"]["kind"] == "thermodynamic_closure")):
+            # the same, with the REVERSE term as the unit
+            selector = np.zeros(n_free)
+            selector[step["forward_index"]] = 1.0
+        else:
             continue  # a derived slot is an output here, not an equation
         gas_stoich, delta_nu = _step_gas_terms(step)
         gas_g, gas_sigma = reaction_gibbs(gas_stoich, temperature_K)
-        selector = np.zeros(n_free)
-        selector[step["forward_index"]] = 1.0
-        selector[step["reverse_index"]] = -1.0
         rows_a.append(_adsorbate_row(step, n_ads))
         rows_l.append(selector)
         offsets_c.append(gas_g + delta_nu * RT * LN10 * log10_pressure_ratio)
         sigmas_c.append(gas_sigma)
+        equation_steps.append(step)
 
-    if not rows_a:
+    if closure_steps and not rows_a:
         raise ValueError(
             f"{mech.spec_id}: every reversible step is constrained, so no fitted "
             "equilibrium constant determines the adsorbate free energies and "
             "there is nothing to close against."
         )
 
-    a = np.vstack(rows_a)
-    selectors = np.vstack(rows_l)
-    c = np.asarray(offsets_c)
-    a_pinv = np.linalg.pinv(a)
+    if rows_a:
+        a = np.vstack(rows_a)
+        selectors = np.vstack(rows_l)
+        c = np.asarray(offsets_c)
+        a_pinv = np.linalg.pinv(a)
 
     derived_names, weights, offsets, sigma_tables = [], [], [], []
     for step in closure_steps:
@@ -426,20 +445,31 @@ def closure_map(mech, temperature_K: float, *,
         # log10 k_rev_j = log10 k_fwd_j - log10 K_x,j
         coeff = row @ a_pinv                       # (n_eq,)
         w = np.zeros(n_free)
-        w[step["forward_index"]] = 1.0
+        equilibrated = bool(step["constraint"].get("equilibrated"))
+        if step["forward_index"] is not None:
+            # log10 k_rev = log10 k_fwd - log10 K: the forward term
+            w[step["forward_index"]] = 1.0
+            sign = 1.0
+        elif not equilibrated:
+            # the forward is a species limit's UNIT reference: log10 k_fwd = 0 in
+            # the child's units, so log10 k_rev = -log10 K
+            sign = 1.0
+        else:
+            # a closure-equilibrated step: the derived slot IS log10 K
+            sign = -1.0
         w -= coeff @ selectors                     # from the adsorbate solve
         constant = ((-coeff @ c + gas_g) / (RT * LN10)
                     + delta_nu * log10_pressure_ratio)
+        if sign < 0:
+            w = -w
+            constant = -constant
 
         # Table-only sigma: the gas terms enter through c (via coeff) and
         # through gas_g directly; species sigmas are independent across the
         # equations only if no species repeats, which is not guaranteed -- so
         # propagate per SPECIES, not per equation.
         sensitivity: dict[str, float] = {}
-        for eq_index, eq_step in enumerate(
-                s for s in mech.steps
-                if s["reversible"] and s["reverse_index"] is not None
-                and s["reverse_index"] < n_free):
+        for eq_index, eq_step in enumerate(equation_steps):
             eq_gas, _ = _step_gas_terms(eq_step)
             for species, nu in eq_gas.items():
                 sensitivity[species] = (sensitivity.get(species, 0.0)
@@ -454,18 +484,46 @@ def closure_map(mech, temperature_K: float, *,
         # suffix keeps a derived constant from ever being mistaken for a fitted
         # one in a report); read the name off the slot rather than re-deriving
         # it here, so the two can never disagree.
-        derived_names.append(mech.derived_names[step["reverse_index"] - n_free])
+        slot = step["equilibrium_index"] if (step["forward_index"] is None and equilibrated) else step["reverse_index"]
+        derived_names.append(mech.derived_names[slot - n_free])
         weights.append(w)
         offsets.append(constant)
         sigma_tables.append(sigma_g / (RT * LN10))
+
+    # Derived denominator constants: a ratio or product of two slots, each a
+    # free constant (a unit vector) or a derived one (its row above). Affine in
+    # the free log10 constants, like everything else here.
+    by_name = {name: (w, c0, sg) for name, w, c0, sg in zip(derived_names, weights, offsets, sigma_tables)}
+    for term in mech.derived_terms:
+        parts = []
+        for of in term["of"]:
+            if of in mech.constant_names:
+                unit = np.zeros(n_free); unit[mech.constant_names.index(of)] = 1.0
+                parts.append((unit, 0.0, 0.0))
+            elif of in by_name:
+                parts.append(by_name[of])
+            else:
+                raise ValueError(
+                    f"{mech.spec_id}: derived constant {term['name']!r} names {of!r}, which is "
+                    "neither a free constant nor a closure-derived one")
+        (w0, c0, s0), (w1, c1, s1) = parts
+        signs = (1.0, -1.0) if term["kind"] == "ratio" else (1.0, 1.0)
+        w = signs[0] * w0 + signs[1] * w1
+        c0_ = signs[0] * c0 + signs[1] * c1
+        sg = float(np.sqrt(s0 ** 2 + s1 ** 2))
+        derived_names.append(term["name"]); weights.append(w); offsets.append(c0_); sigma_tables.append(sg)
+        by_name[term["name"]] = (w, c0_, sg)
+    if tuple(derived_names) != tuple(mech.derived_names):
+        raise RuntimeError(f"closure_map emitted {derived_names} but the mechanism packs {mech.derived_names}")
 
     return ClosureMap(
         derived_names=tuple(derived_names),
         weights=np.vstack(weights),
         offsets=np.asarray(offsets),
         sigma_tables_log10=np.asarray(sigma_tables),
-        adsorbate_transform=-(a_pinv @ selectors),
-        adsorbate_offsets=-(a_pinv @ c),
+        # with no closure step the adsorbate free energies are not determined here
+        adsorbate_transform=-(a_pinv @ selectors) if rows_a else np.zeros((n_ads, n_free)),
+        adsorbate_offsets=-(a_pinv @ c) if rows_a else np.full(n_ads, np.nan),
         temperature_K=float(temperature_K),
         pressure_Pa=float(pressure_Pa),
         source=SOURCE_TAG,
