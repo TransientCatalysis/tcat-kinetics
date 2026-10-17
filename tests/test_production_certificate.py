@@ -116,3 +116,19 @@ def test_the_certificate_is_not_differentiated_through_and_the_trace_is():
     J_cert = jax.jacfwd(lambda kk: production(kk, y, dt, theta0, "CO2",
                                               with_certificate=True)[0])(k)
     assert np.asarray(J_cert).tobytes() == np.asarray(J_plain).tobytes()
+
+
+def test_a_first_call_inside_a_trace_does_not_poison_later_transforms():
+    """The cached program must close over no tracer. Its stoichiometric
+    coefficients were built on the first call for each key, so a first call made
+    inside a jit-traced Jacobian left a tracer in the cache, and the next
+    transform (a Hessian) raised UnexpectedTracerError -- found by the lever-1
+    proof, where the joint fitter's first PLAIN call moved inside its Jacobian."""
+    mech, k, y, dt = _plain()
+    _integrate, production = it.compile_integrator(mech, it.SDIRK2_SOLVER)
+    theta0 = it.clean_surface(mech)
+    y = y[:101]
+    f = lambda kk: jnp.sum(production(kk, y, dt, theta0, "CO2") ** 2)
+    jax.jit(jax.jacfwd(f))(k)                         # first call: inside a trace
+    jax.jacfwd(jax.jacfwd(f))(k)                      # a different transform afterwards
+    production(k, y, dt, theta0, "CO2")               # and a concrete call

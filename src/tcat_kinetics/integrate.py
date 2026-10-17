@@ -911,7 +911,12 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
             if step["gas_reactant"] == species:
                 c -= 1
             coeffs.append(float(c))
-        coeff = jnp.asarray(coeffs)
+        # NUMPY, never jnp: this runs on the FIRST call for a key, and if that
+        # call is inside a trace (a fitter's jacfwd under jit), a jnp array made
+        # here is a tracer that the cached program then closes over -- every later
+        # transform of it raises UnexpectedTracerError (found 2026-10-17, when the
+        # joint fitter's first plain call moved inside its Jacobian).
+        coeff = np.asarray(coeffs, dtype=float)
 
         @jax.jit
         def _run(k, y, dt, theta0):
@@ -942,7 +947,7 @@ def _production_coefficients(mech, species):
         if step["gas_reactant"] == species:
             c -= 1
         coeffs.append(float(c))
-    return jnp.asarray(coeffs)
+    return np.asarray(coeffs, dtype=float)       # numpy: see the plain path's `coeff`
 
 
 def _compile_dae_integrator(mech, solver):
