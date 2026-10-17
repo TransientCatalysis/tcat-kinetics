@@ -269,7 +269,7 @@ def compile_rational_rhs(mech):
 LOG_VACANCY_FLOOR = -34.5
 
 
-def _make_rational_step(dtheta_dt, dtheta_dt_at, n_ads, budget=None):
+def _make_rational_step(dtheta_dt, dtheta_dt_at, n_ads, budget=None, gate=None):
     """`_make_step` with the vacancy carried as z = ln theta_v.
 
     Unknowns ``x = [theta_next, z]``; rows: the backward-Euler balance of every
@@ -282,6 +282,7 @@ def _make_rational_step(dtheta_dt, dtheta_dt_at, n_ads, budget=None):
     theta_v > 0 -- the site-balance row makes the two vacancies agree there.
     """
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+    gate_projected, gate_polish = gate or (None, None)
 
     def _step(theta, y1, k, dt):
         theta_v0 = jnp.maximum(1.0 - jnp.sum(theta), jnp.exp(LOG_VACANCY_FLOOR))
@@ -311,8 +312,8 @@ def _make_rational_step(dtheta_dt, dtheta_dt_at, n_ads, budget=None):
                 damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
                 return x - damp * step, None
 
-            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
-            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            x = _phase(lambda v: projected(v, None)[0], x0, n_projected, f, gate_projected)
+            x = _phase(lambda v: polish(v, None)[0], x, n_polish, f, gate_polish)
             return x
 
         def tangent_solve(g, y):
@@ -493,21 +494,67 @@ NEWTON_BUDGETS = {
 #: Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
 #: ODEs, and an equilibrated extent or a scaled coverage is an algebraic unknown.
 SDIRK2_SOLVER = "sdirk2-damped-20x40"
+
+#: `sdirk2-gated-20x40` (PI, 2026-10-17): the SAME scheme, caps and retake rule
+#: as `sdirk2-damped-20x40`, with each Newton phase stopped once it has
+#: converged instead of always running to its cap: the projected phase exits at
+#: max|f| <= GATED_PROJECTED_TOL, the polish at max|f| <= GATED_POLISH_TOL, and
+#: either still stops at 20 / 40. Tangents are unchanged (`custom_root`'s IFT at
+#: the returned root). Measured on notebook 03's joint TST problem at its
+#: optimum: residual 10.5x, Jacobian 5.2x, the whole joint fit 780 -> 140 s;
+#: residual within 1e-11 relative of the capped solve at a fixed point
+#: (`WALLTIME-FLOOR-2026-10-16.md` section 12). Stopping earlier moves the last
+#: digits of the root, so this is a different computation under its own hashed
+#: name, and the two tolerances are constants of that name (fragile 47), never
+#: knobs. A FIXED smaller budget is not the same thing: at 10x10 SDIRK2's stage
+#: gate retook different steps by backward Euler and the trace moved by 2.8e-4.
+SDIRK2_GATED_SOLVER = "sdirk2-gated-20x40"
+GATED_PROJECTED_TOL = 1e-10
+GATED_POLISH_TOL = 1e-14
+#: solver name -> (projected-phase exit, polish exit); absent = run to the caps
+GATED_TOLERANCES = {SDIRK2_GATED_SOLVER: (GATED_PROJECTED_TOL, GATED_POLISH_TOL)}
+SDIRK2_SOLVERS = (SDIRK2_SOLVER, SDIRK2_GATED_SOLVER)
 KVAERNO3_SOLVER = "kvaerno3-diffrax-rtol1e-3"
 KVAERNO3_RTOL = 1e-3
 SDIRK2_GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
 #: How far outside the simplex an SDIRK2 step may land before it is retaken by
 #: backward Euler: rounding, not chemistry.
 SDIRK2_SIMPLEX_TOL = 1e-9
-MARCHING_SOLVERS = tuple(NEWTON_BUDGETS) + (SDIRK2_SOLVER, KVAERNO3_SOLVER)
+MARCHING_SOLVERS = tuple(NEWTON_BUDGETS) + (SDIRK2_SOLVER, SDIRK2_GATED_SOLVER, KVAERNO3_SOLVER)
 
 
 def _budget(solver):
     if solver in NEWTON_BUDGETS:
         return NEWTON_BUDGETS[solver]
-    if solver == SDIRK2_SOLVER:
+    if solver in SDIRK2_SOLVERS:
         return (20, 40)
     raise ValueError(f"unknown gradientless solver {solver!r}; expected one of {list(MARCHING_SOLVERS)}")
+
+
+def _gate(solver):
+    """The solver's (projected, polish) exit tolerances, or None: run to the caps."""
+    return GATED_TOLERANCES.get(solver)
+
+
+def _phase(body, x, n, f, tol):
+    """One Newton phase: `body` applied `n` times, or -- under a gate -- while
+    max|f(x)| > `tol`, at most `n` times.
+
+    Without a gate this is exactly the `lax.scan` every step used before
+    2026-10-17, so a capped solver's program (and its goldens) does not move.
+    A NaN residual fails `> tol` and ends a gated phase at once: a non-finite
+    iterate never recovers under either phase, and the certificate reports it.
+    """
+    if tol is None:
+        x, _ = jax.lax.scan(lambda x, _: (body(x), None), x, None, length=n)
+        return x
+
+    def cond(carry):
+        x, i = carry
+        return (i < n) & (jnp.max(jnp.abs(f(x))) > tol)
+
+    x, _ = jax.lax.while_loop(cond, lambda c: (body(c[0]), c[1] + 1), (x, 0))
+    return x
 
 
 def _scan_sdirk2(call, state0, aux0, y, k, dt):
@@ -625,7 +672,7 @@ N_NEWTON = N_PROJECTED + N_POLISH
 TRUST_RADIUS = 0.5
 
 
-def _make_step(dtheta_dt, budget=None):
+def _make_step(dtheta_dt, budget=None, gate=None):
     """Close a single backward-Euler step over a mechanism's right-hand side.
 
     ``budget`` is the ``(projected, polish)`` iteration pair from
@@ -671,6 +718,7 @@ def _make_step(dtheta_dt, budget=None):
     """
 
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+    gate_projected, gate_polish = gate or (None, None)
 
     def _step(theta, y1, k, dt):
         guess = _project(theta + dt * dtheta_dt(theta, y1, k))
@@ -689,8 +737,8 @@ def _make_step(dtheta_dt, budget=None):
                 damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
                 return x - damp * step, None
 
-            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
-            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            x = _phase(lambda v: projected(v, None)[0], x0, n_projected, f, gate_projected)
+            x = _phase(lambda v: polish(v, None)[0], x, n_polish, f, gate_polish)
             return x
 
         def tangent_solve(g, y):
@@ -766,7 +814,7 @@ def _project_augmented(x, n_ads):
     return jnp.concatenate([theta, xi])
 
 
-def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None):
+def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     """One backward-Euler step of the index-1 DAE. Same Newton, more unknowns.
 
     Unknowns are ``x = [theta_next, xi]`` with ``xi_e = dt * r_e`` the EXTENT of
@@ -786,6 +834,7 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None):
     Returns ``(theta_next, xi_next, resnorm)``.
     """
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+    gate_projected, gate_polish = gate or (None, None)
 
     def _step(theta, xi, y1, k, dt):
         theta_guess = _project_dae(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
@@ -807,8 +856,8 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None):
                 damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
                 return x - damp * step, None
 
-            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
-            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            x = _phase(lambda v: projected(v, None)[0], x0, n_projected, f, gate_projected)
+            x = _phase(lambda v: polish(v, None)[0], x, n_polish, f, gate_polish)
             return x
 
         def tangent_solve(g, y):
@@ -863,13 +912,13 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     if lumped:
         dtheta_dt, rates, dtheta_dt_at = compile_rational_rhs(mech)
         step_fn = _make_rational_step(dtheta_dt, dtheta_dt_at, len(mech.adsorbates),
-                                      _budget(solver))
+                                      _budget(solver), _gate(solver))
     else:
         dtheta_dt, rates = compile_rhs(mech)
-        step_fn = _make_step(dtheta_dt, _budget(solver))
+        step_fn = _make_step(dtheta_dt, _budget(solver), _gate(solver))
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
-    if solver == SDIRK2_SOLVER:
+    if solver in SDIRK2_SOLVERS:
         def call(state, aux, yv, k, c):
             nxt, res = step_fn(state, yv, k, c)
             return nxt, aux, res
@@ -966,10 +1015,10 @@ def _compile_dae_integrator(mech, solver):
     rhs_kin, rates_kin, S_eq, constraint = compile_dae_rhs(mech)
     n_ads = len(mech.adsorbates)
     n_eq = len(mech.equilibrated_steps)
-    step_fn = _make_dae_step(rhs_kin, S_eq, constraint, n_ads, _budget(solver))
+    step_fn = _make_dae_step(rhs_kin, S_eq, constraint, n_ads, _budget(solver), _gate(solver))
     kinetic_positions = [i for i in range(len(mech.steps)) if i not in mech.equilibrated_steps]
     order = np.argsort(list(kinetic_positions) + list(mech.equilibrated_steps))
-    sdirk = solver == SDIRK2_SOLVER
+    sdirk = solver in SDIRK2_SOLVERS
 
     @jax.jit
     def integrate_full(k, y, dt, theta0):
@@ -1136,7 +1185,7 @@ def compile_quasi_steady_rhs(mech):
     return rates, dtheta_full, states, q_rows, q_vac
 
 
-def _make_quasi_steady_step(parts, n_q, budget=None):
+def _make_quasi_steady_step(parts, n_q, budget=None, gate=None):
     """One backward-Euler step with the quasi-steady species' ln w as unknowns.
 
     Unknowns ``x = [theta_s, z]``, z = ln w (positive by construction, the
@@ -1171,6 +1220,7 @@ def _make_quasi_steady_step(parts, n_q, budget=None):
     carry_vac = q_vac is None
     q_species = sorted(q_rows, key=lambda a: q_rows[a])
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
+    gate_projected, gate_polish = gate or (None, None)
     idx = jnp.asarray(states)
 
     def algebraic(theta_s, theta_prev, w, theta_v, y1, k, dt):
@@ -1248,8 +1298,8 @@ def _make_quasi_steady_step(parts, n_q, budget=None):
                 damp = TRUST_RADIUS / (TRUST_RADIUS + jnp.linalg.norm(step))
                 return x - damp * step, None
 
-            x, _ = jax.lax.scan(projected, x0, None, length=n_projected)
-            x, _ = jax.lax.scan(polish, x, None, length=n_polish)
+            x = _phase(lambda v: projected(v, None)[0], x0, n_projected, f, gate_projected)
+            x = _phase(lambda v: polish(v, None)[0], x, n_polish, f, gate_polish)
             return x
 
         def tangent_solve(g, yv):
@@ -1275,7 +1325,7 @@ def _compile_quasi_steady_integrator(mech, solver):
     rates, _dtheta_full, states, _q_rows, _q_vac = parts
     n_ads = len(mech.adsorbates)
     n_q = len(mech.quasi_steady)
-    step_fn = _make_quasi_steady_step(parts, n_q, _budget(solver))
+    step_fn = _make_quasi_steady_step(parts, n_q, _budget(solver), _gate(solver))
     idx = jnp.asarray(states)
     n_z = n_q + (1 if _q_vac is None else 0)
 
@@ -1293,7 +1343,7 @@ def _compile_quasi_steady_integrator(mech, solver):
         z0 = jnp.zeros(n_z)
         if n_z > n_q:
             z0 = z0.at[n_q].set(jnp.log(jnp.maximum(1.0 - jnp.sum(th0), jnp.exp(LOG_VACANCY_FLOOR))))
-        if solver == SDIRK2_SOLVER:
+        if solver in SDIRK2_SOLVERS:
             traj_s, zs, worst = _scan_sdirk2(step_fn, th0, z0, y, k, dt)
         else:
             (_, _, worst), (traj_s, zs) = jax.lax.scan(body, (th0, z0, 0.0), y[1:])
