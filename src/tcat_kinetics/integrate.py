@@ -835,6 +835,12 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     rate of one gas species, summed over every step that releases or consumes it.
     Derived from the mechanism rather than hard-coded to one step, so a mechanism
     with two CO2-producing routes is handled without touching this file.
+    With ``with_certificate=True`` it returns ``(trace, newton_residual_max)``
+    from the SAME integration: a fitter that gates every trial point on the
+    certificate used to integrate each trajectory twice, once for the trace and
+    once for the certificate -- half the cost of every joint residual (measured
+    2026-10-16, `WALLTIME-FLOOR-2026-10-16.md`). The default keeps the program
+    that every golden was recorded on, unchanged.
 
     A mechanism with quasi-equilibrated steps takes the DAE path
     (`compile_dae_rhs`, `_make_dae_step`) under the SAME solver name: the
@@ -889,9 +895,10 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     # short per-temperature fit (profiled). Same computation, compiled once.
     _compiled = {}
 
-    def production(k, y, dt, theta0, species):
-        if species in _compiled:
-            return _compiled[species](k, y, dt, theta0)
+    def production(k, y, dt, theta0, species, with_certificate=False):
+        key = (species, bool(with_certificate))
+        if key in _compiled:
+            return _compiled[key](k, y, dt, theta0)
         if species not in gas_index:
             raise ValueError(f"{species!r} is not a gas species of this mechanism "
                              f"{list(mech.gas)}")
@@ -904,19 +911,24 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
             if step["gas_reactant"] == species:
                 c -= 1
             coeffs.append(float(c))
-        coeff = jnp.asarray(coeffs)
+        # NUMPY, never jnp: this runs on the FIRST call for a key, and if that
+        # call is inside a trace (a fitter's jacfwd under jit), a jnp array made
+        # here is a tracer that the cached program then closes over -- every later
+        # transform of it raises UnexpectedTracerError (found 2026-10-17, when the
+        # joint fitter's first plain call moved inside its Jacobian).
+        coeff = np.asarray(coeffs, dtype=float)
 
         @jax.jit
         def _run(k, y, dt, theta0):
-            traj, _worst = integrate(k, y, dt, theta0)
+            traj, worst = integrate(k, y, dt, theta0)
 
             def at(theta, y1):
                 return rates(theta, y1, k)
 
             r = jax.vmap(at)(traj, y)
-            return r @ coeff
+            return (r @ coeff, worst) if with_certificate else r @ coeff
 
-        _compiled[species] = _run
+        _compiled[key] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
@@ -935,7 +947,7 @@ def _production_coefficients(mech, species):
         if step["gas_reactant"] == species:
             c -= 1
         coeffs.append(float(c))
-    return jnp.asarray(coeffs)
+    return np.asarray(coeffs, dtype=float)       # numpy: see the plain path's `coeff`
 
 
 def _compile_dae_integrator(mech, solver):
@@ -996,23 +1008,24 @@ def _compile_dae_integrator(mech, solver):
     # short per-temperature fit (profiled). Same computation, compiled once.
     _compiled = {}
 
-    def production(k, y, dt, theta0, species):
-        if species in _compiled:
-            return _compiled[species](k, y, dt, theta0)
+    def production(k, y, dt, theta0, species, with_certificate=False):
+        key = (species, bool(with_certificate))
+        if key in _compiled:
+            return _compiled[key](k, y, dt, theta0)
         coeff = _production_coefficients(mech, species)
 
         @jax.jit
         def _run(k, y, dt, theta0):
-            traj, r_eq, _worst = integrate_full(k, y, dt, theta0)
+            traj, r_eq, worst = integrate_full(k, y, dt, theta0)
 
             def at(theta, y1):
                 return rates_kin(theta, y1, k)
 
             r_kin = jax.vmap(at)(traj, y)
             r_all = jnp.concatenate([r_kin, r_eq], axis=1)[:, order]
-            return r_all @ coeff
+            return (r_all @ coeff, worst) if with_certificate else r_all @ coeff
 
-        _compiled[species] = _run
+        _compiled[key] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
@@ -1306,22 +1319,23 @@ def _compile_quasi_steady_integrator(mech, solver):
     # short per-temperature fit (profiled). Same computation, compiled once.
     _compiled = {}
 
-    def production(k, y, dt, theta0, species):
-        if species in _compiled:
-            return _compiled[species](k, y, dt, theta0)
+    def production(k, y, dt, theta0, species, with_certificate=False):
+        key = (species, bool(with_certificate))
+        if key in _compiled:
+            return _compiled[key](k, y, dt, theta0)
         coeff = _production_coefficients(mech, species)
 
         @jax.jit
         def _run(k, y, dt, theta0):
-            _traj, traj_s, zs, _worst = integrate_full(k, y, dt, theta0)
+            _traj, traj_s, zs, worst = integrate_full(k, y, dt, theta0)
             if n_z > n_q:
                 r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z[:n_q]), y1, k,
                                                      jnp.exp(z[n_q])))(traj_s, zs, y)
             else:
                 r = jax.vmap(lambda th, z, y1: rates(th, jnp.exp(z), y1, k))(traj_s, zs, y)
-            return r @ coeff
+            return (r @ coeff, worst) if with_certificate else r @ coeff
 
-        _compiled[species] = _run
+        _compiled[key] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
@@ -1371,17 +1385,19 @@ def _compile_kvaerno3_integrator(mech):
 
     _compiled = {}
 
-    def production(k, y, dt, theta0, species):
-        if species in _compiled:
-            return _compiled[species](k, y, dt, theta0)
+    def production(k, y, dt, theta0, species, with_certificate=False):
+        key = (species, bool(with_certificate))
+        if key in _compiled:
+            return _compiled[key](k, y, dt, theta0)
         coeff = _production_coefficients(mech, species)
 
         @jax.jit
         def _run(k, y, dt, theta0):
-            traj, _cert = _solve(k, y, dt, theta0)
-            return jax.vmap(lambda th, y1: rates(th, y1, k))(traj, y) @ coeff
+            traj, cert = _solve(k, y, dt, theta0)
+            out = jax.vmap(lambda th, y1: rates(th, y1, k))(traj, y) @ coeff
+            return (out, jax.lax.stop_gradient(cert)) if with_certificate else out
 
-        _compiled[species] = _run
+        _compiled[key] = _run
         return _run(k, y, dt, theta0)
 
     return integrate, production
