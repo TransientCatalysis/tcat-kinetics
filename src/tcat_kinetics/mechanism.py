@@ -659,7 +659,7 @@ def spec_reactor(mech) -> dict | None:
     if method not in ("tracer-shift",):
         raise ValueError(
             f"{mech.spec_id} asks for inlet reconstruction {method!r}, which is not "
-            "implemented. 'declared' needs a logged valve schedule, which this "
-            "campaign does not have -- see section 1.4 of the meeting agenda."
+            "implemented. 'declared' needs a logged valve schedule, which a "
+            "randomised-dwell PRBS record does not usually carry."
         )
     return block

@@ -634,7 +634,7 @@ def clean_bed(mech, grid: AxialGrid):
 
 
 # --------------------------------------------------------------------------- #
-# Quasi-steady gas: the cqbax reduction with the roles swapped
+# Quasi-steady gas: the circx reduction with the roles swapped
 # --------------------------------------------------------------------------- #
 
 def gas_affine_terms(mech):
@@ -712,7 +712,7 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
                                  rate_basis: str = "per-catalyst-mass"):
     """The quasi-steady-gas axial integrator: march coverages, SOLVE the gas.
 
-    The cqbax reduction with the roles swapped. It was written on the premise
+    The circx reduction with the roles swapped. It was written on the premise
     that the gas transits the bed in tens of milliseconds while the coverages
     relax over SECONDS, so the gas is the fast state to eliminate. **That premise
     is false on the bed it was written for, and it is why this solver is a measured
@@ -724,7 +724,7 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
     milliseconds at the CO feed rate; and theta_CO* finishes rising BEFORE the
     inlet CO edge does. The coverages are slaved to their gas; what is slow is the
     inlet edge. So eliminating the gas throws away the coupling that sets the
-    response, and the reduction worth trying is the cqbax direction after all
+    response, and the reduction worth trying is the circx direction after all
     (eliminate the fast surface, march the gas). Kept because the null is
     measured and tested, not because the hierarchy below holds. Here the
     COVERAGES are marched and the GAS profile is eliminated: at each step the axial transport-reaction balance

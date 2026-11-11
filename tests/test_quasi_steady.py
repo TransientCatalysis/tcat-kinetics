@@ -1,6 +1,6 @@
 """Quasi-steady species: a coverage that vanishes in a limit, and the limit itself.
 
-The 186 C reduction of 2026-09-29 left two flat directions no step move could take:
+A reduction of measured PRBS data left two flat directions no step move could take:
 k1 + k2 + k3 (every site-consuming step faster, the vacancy smaller -- the saturated
 surface) and k_3 + k4 / 2 (O* consumed faster, its coverage smaller). Both are the
 same limit on a SPECIES: every rate term carrying theta_X^p has its constant scaled by
@@ -30,11 +30,10 @@ IRREV = SPECS / "model-spec-co-ox-irreversible.json"
 
 pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
-#: Near a fitted optimum of a merged eight-constant mechanism, softened so the
-#: parent is cheap: the vacancy is small and O* is nearly absent, which is the
-#: regime that asked for both limits.
-PARENT_LOG10 = {"k1": 4.7, "k_1": 0.98, "k2": 3.4, "k_2": 1.07, "k3": 1.9, "k_3": 8.0,
-                "k4": 3.4}
+#: Invented round constants (log10) for a merged eight-constant mechanism, chosen so
+#: the vacancy is small and O* is nearly absent: the regime that asks for both limits.
+PARENT_LOG10 = {"k1": 5.0, "k_1": 1.0, "k2": 3.5, "k_2": 1.0, "k3": 2.0, "k_3": 8.0,
+                "k4": 3.5}
 DT = 0.05
 VACANCY = {"species": "*", "reference": {"step": 1, "direction": "forward"}}
 OXYGEN = {"species": "O*", "reference": {"step": 4, "direction": "forward"}}
@@ -228,10 +227,10 @@ def test_a_reference_that_carries_another_vanished_species_is_refused():
 
 def test_o_star_alone_is_solved_on_a_nearly_saturated_surface():
     """The vacancy is a remainder here and every O* producer carries it. With
-    k1 at the 8.5 cap the free vacancy is ~1e-6; before ln theta_v was carried
-    as an unknown the step left the manifold (certificate 6.5e62 on the 186 C
-    refit point, 2026-09-29). Now it is the limit of the parent there too."""
-    saturated = dict(PARENT_LOG10, k1=8.5, k2=7.2, k3=5.7, k_3=12.7, k4=6.8)
+    k1 at a large invented value the free vacancy is ~1e-6; before ln theta_v was
+    carried as an unknown the step left the manifold there (a certificate tens of
+    decades above admissible). Now it is the limit of the parent there too."""
+    saturated = dict(PARENT_LOG10, k1=8.5, k2=7.0, k3=5.5, k_3=12.5, k4=7.0)
     child = _child(OXYGEN)
     constants = dict(saturated)
     constants["k_3'"] = constants.pop("k_3") - 2 * constants.pop("k4")

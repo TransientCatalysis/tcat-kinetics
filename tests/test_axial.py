@@ -31,7 +31,7 @@ from tcat_kinetics import transport as tr
 #: repository. Whoever holds it points TCAT_AXIAL_REFERENCE at the file; without it these
 #: tests are skipped BY NAME below, never passed.
 FIXTURE = Path(os.environ.get("TCAT_AXIAL_REFERENCE")
-               or Path(__file__).parent / "fixtures" / "psu_b29_t186.npz")
+               or Path(__file__).parent / "fixtures" / "axial_reference.npz")
 SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
 
 pytestmark = pytest.mark.skipif(
@@ -72,6 +72,20 @@ def psu_mechanism():
     )
     document["mechanism"]["activity_basis"] = "partial_pressure"
     return mech_mod.from_document(document)
+
+
+def _dispersion(ref, bed):
+    """The axial dispersion coefficient of the reference's own bed and feed, computed
+    from its geometry and gas properties -- so no test carries a number of that bed."""
+    s = lambda k: float(ref[k])
+    names = ["CO", "O2", "CO2", "He", "Ar"]
+    binary = tr.binary_diffusivity_matrix(names, s("T"), s("P"))
+    y = np.array([s("yCO"), s("yO2"), s("yCO2"), 0.0, s("yAr")])
+    y[3] = 1.0 - y.sum()
+    molecular = tr.wilke_mixture_diffusivity(y, binary)[4]
+    us0 = s("QT") / bed.area_m2
+    return float(tr.axial_dispersion(molecular, us0, bed.particle_diameter_m,
+                                     bed.void_fraction))
 
 
 def _operators(ref, bed, mech, grid, dt):
@@ -185,14 +199,7 @@ def test_the_tracer_channel_is_reproduced_with_no_fitted_parameters(ref, bed):
     everything built on top.
     """
     s = lambda k: float(ref[k])
-    names = ["CO", "O2", "CO2", "He", "Ar"]
-    binary = tr.binary_diffusivity_matrix(names, s("T"), s("P"))
-    y = np.array([s("yCO"), s("yO2"), s("yCO2"), 0.0, s("yAr")])
-    y[3] = 1.0 - y.sum()
-    molecular = tr.wilke_mixture_diffusivity(y, binary)[4]
-    us0 = s("QT") / bed.area_m2
-    dispersion = float(tr.axial_dispersion(molecular, us0, bed.particle_diameter_m,
-                                           bed.void_fraction))
+    dispersion = _dispersion(ref, bed)
 
     stamps = np.concatenate([[0.0], ref["timeAr"] + s("steady")])
     measured = np.concatenate([[ref["CoutAr"][0]], ref["CoutAr"]])
@@ -208,18 +215,19 @@ def test_the_tracer_channel_is_reproduced_with_no_fitted_parameters(ref, bed):
     assert rmse / span < 0.01, rmse / span
 
 
-def test_a_step_input_eventually_fills_the_bed_to_the_inlet_value(bed):
+def test_a_step_input_eventually_fills_the_bed_to_the_inlet_value(ref, bed):
     """Conservation, in the only form that needs no reference: with no reaction and a
     held inlet, the outlet must reach the inlet exactly. Any imbalance in the
     discretisation shows up as a plateau that is not 1."""
     dt = 2e-3
     feed = np.ones(int(3.0 / dt))
     out = ax.simulate_tracer(bed, ax.AxialGrid(n_nodes=21, outlet="convective"),
-                             feed, dt, dispersion=9.16e-5, total_flow_m3_s=1.79211e-6)
+                             feed, dt, dispersion=_dispersion(ref, bed),
+                             total_flow_m3_s=float(ref["QT"]))
     assert abs(out[-1] - 1.0) < 1e-6, out[-1]
 
 
-def test_less_dispersion_delays_the_breakthrough(bed):
+def test_less_dispersion_delays_the_breakthrough(ref, bed):
     """The dispersion coefficient must act like dispersion.
 
     A sign error or a factor on D_L still produces a smooth breakthrough curve, so
@@ -230,9 +238,9 @@ def test_less_dispersion_delays_the_breakthrough(bed):
     feed = np.ones(int(1.0 / dt))
     grid = ax.AxialGrid(n_nodes=41, outlet="convective")
     weak = ax.simulate_tracer(bed, grid, feed, dt, dispersion=1e-6,
-                              total_flow_m3_s=1.79211e-6)
+                              total_flow_m3_s=float(ref["QT"]))
     strong = ax.simulate_tracer(bed, grid, feed, dt, dispersion=1e-3,
-                                total_flow_m3_s=1.79211e-6)
+                                total_flow_m3_s=float(ref["QT"]))
     arrival = lambda y: int(np.argmax(y > 0.5))
     assert arrival(weak) > arrival(strong)
 
@@ -266,12 +274,14 @@ def test_the_reference_outlet_closure_costs_only_a_transient(ref, bed):
     real = np.clip(inl.tracer_shift(stamps, measured, grid_t,
                                     residence_time_s=s("tao")), 0.0, None)
 
+    dispersion = _dispersion(ref, bed)
+
     def gap(n_nodes, feed):
         out = []
         for closure in ("psu", "convective"):
             out.append(ax.simulate_tracer(
                 bed, ax.AxialGrid(n_nodes=n_nodes, outlet=closure), feed, dt,
-                dispersion=9.16e-5, total_flow_m3_s=s("QT")))
+                dispersion=dispersion, total_flow_m3_s=s("QT")))
         return out[0], out[1], float(np.abs(out[0] - out[1]).max())
 
     sharp, smooth = [], []

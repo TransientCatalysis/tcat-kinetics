@@ -672,8 +672,8 @@ def _pp_closure_extend(mech, temperature_K: float, pressure_Pa: float):
     free constants are converted mf<->pp around the existing map: k_mf = k_pp * P
     for every constant whose rate multiplies a gas activity, unchanged otherwise.
     The conversion of each DERIVED constant is applied the same way on the way
-    out. Verified against the reference's own saved Kr and closed k_-4 at 186 C
-    (0.01%) before anything fits with it.
+    out. Verified against the reference model's own saved equilibrium constant and
+    closed reverse constant before anything fits with it.
     """
     import copy
 
