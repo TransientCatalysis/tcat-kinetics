@@ -510,6 +510,29 @@ def test_an_equilibrated_surface_reaction_keeps_its_branch_when_a_fast_kinetic_s
         assert gaps[1] > gaps[2], gaps
 
 
+@pytest.mark.parametrize("solver", [it.BACKWARD_EULER_SOLVER, it.DEFAULT_SOLVER])
+def test_an_extent_above_one_monolayer_per_step_converges_and_is_the_parents_rate(solver):
+    """An equilibrated adsorption feeding a fast cycle turns the surface over
+    many times in one step: here O2 adsorption and the surface reaction are
+    fast enough that CO adsorption's extent is tens of monolayers per step.
+    The globalising phase used to clip every extent to one monolayer, on the
+    reasoning that no honest extent is larger; the damped polish could not
+    cover the rest, so the coverages came out right, the multiplier -- the
+    RATE -- did not, and the certificate read the miss as a non-solution."""
+    log10_k = dict(LH3_LOG10_K, k2=5.5, k3=8.5)
+    parent, child, k_child, parent_at = _lh3_pair(0, log10_k)
+    y, theta0 = _lh3_gas(), jnp.zeros(2)
+    integrate_c, production_c = it.compile_integrator(child, solver)
+    _, production_p = it.compile_integrator(parent, solver)
+    traj_c, worst_c = integrate_c(k_child, y, DT, theta0)
+    assert float(worst_c) < 1e-9, float(worst_c)
+    assert _inside_the_simplex(traj_c)
+    co_c = production_c(k_child, y, DT, theta0, "CO")
+    assert float(jnp.max(jnp.abs(co_c))) * DT > 10.0     # CO consumed: monolayers per step
+    co_p = production_p(parent_at(10), y, DT, theta0, "CO")
+    assert float(jnp.max(jnp.abs(co_c[2:] - co_p[2:]))) < 1e-4 * float(jnp.max(jnp.abs(co_p)))
+
+
 def test_production_of_a_gas_released_by_an_equilibrated_step_is_the_multiplier():
     """With S5 (`CO2* <=> CO2 + *`) equilibrated there is no rate law for CO2
     release; the extent carried out of the scan is the rate, and it matches the

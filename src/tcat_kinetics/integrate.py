@@ -805,23 +805,31 @@ def _project_dae(theta):
 
 
 def _project_augmented(x, n_ads):
-    """`_project_dae` on the coverage rows; the extents clipped to one monolayer.
+    """`_project_dae` on the coverage rows; the extents are left where Newton put them.
 
-    An extent is ``dt * rate`` of an equilibrated step -- how much of a site's
-    worth moved through it in one step -- so no honest value exceeds one in
-    magnitude. Globalisation only, exactly as `_project`.
+    The residual is LINEAR in the extents (they enter as ``-S_eq @ xi`` and
+    nowhere else), so the coverages of a Newton iterate never depend on the
+    extents it started from: bounding them protects nothing. Until 2026-11-11
+    they were clipped to one monolayer here, on the reasoning that an extent
+    is ``dt * rate`` and no honest value exceeds one site's worth. That is
+    false for a cycle: an equilibrated adsorption feeding a fast reaction
+    turns the surface over many times in one step. Measured on a three-step
+    Langmuir-Hinshelwood CO oxidation with CO adsorption equilibrated and an
+    extent of tens of monolayers per step: every projected iterate was pinned
+    at one, the polish phase's trust radius could not cover the rest within
+    its budget, and the step returned the right coverages with the wrong
+    multiplier and a certificate of order 100. A box on an extent must never
+    bind on a physical rate. Globalisation only, exactly as `_project`.
     """
-    theta = _project_dae(x[:n_ads])
-    xi = jnp.clip(x[n_ads:], -1.0, 1.0)
-    return jnp.concatenate([theta, xi])
+    return jnp.concatenate([_project_dae(x[:n_ads]), x[n_ads:]])
 
 
 def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     """One backward-Euler step of the index-1 DAE. Same Newton, more unknowns.
 
     Unknowns are ``x = [theta_next, xi]`` with ``xi_e = dt * r_e`` the EXTENT of
-    each equilibrated step over the step (O(coverage), so `TRUST_RADIUS` and
-    the projection mean the same thing on every row). Rows are the coverage
+    each equilibrated step over the step, in coverage units like every other
+    unknown (and unbounded: see `_project_augmented`). Rows are the coverage
     balance -- every species keeps its row, with the equilibrated steps'
     contribution ``S_eq @ xi`` -- and one constraint row per equilibrated step.
     The system is square, so `custom_root` and its implicit-function-theorem
