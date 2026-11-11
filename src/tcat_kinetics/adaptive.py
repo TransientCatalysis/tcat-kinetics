@@ -2,10 +2,11 @@
 
 `axial.compile_axial_integrator` marches a fixed-step Strang split and certifies
 each implicit solve; its step error is first order and was measured against the
-solver below at PSU's constants: the CO2 outlet differs by 2.1% of range at 4 ms,
-1.1% at 2 ms and 0.5% at 1 ms, halving with the step, while two tolerances of this
-solver agree to 0.01%. PSU's own ode15s was error-controlled, so the objective
-they minimised contained no under-resolution region; a fixed step does.
+solver below at the reference model's fitted constants: the CO2 outlet differs by a
+few percent of range at a millisecond-scale step, halving with the step, while two
+tolerances of this solver agree far more closely. The reference MATLAB model's own
+ode15s was error-controlled, so the objective it minimised contained no
+under-resolution region; a fixed step does.
 
 This module integrates the SAME semi-discrete equations -- the transport operator
 from `axial.transport_matrix`, `compile_rhs`'s surface kinetics, the velocity
@@ -51,7 +52,7 @@ def _fail_soft() -> None:
 
     The environment variable above only works if nothing imported equinox first,
     and that is not something this module can guarantee -- a caller that imports
-    `diffrax` before `tcat_coox.adaptive` (a test file's `importorskip`, say) gets
+    `diffrax` before `tcat_kinetics.adaptive` (a test file's `importorskip`, say) gets
     the raising mode and then one bad multistart takes the whole fit down.
 
     So the mode is also set directly. `equinox._errors` resolves it PER CALL from
@@ -219,7 +220,7 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
     and coverage fields on that grid plus a certificate slot holding the number
     of REJECTED steps (an error-controlled solver's analogue of an unconverged
     implicit solve is a step it had to redo; zero is clean). `inlet_knots`, when
-    given, are the times where the inlet table is only C0 -- PSU's `tR` -- and
+    given, are the times where the inlet table is only C0 -- the reference model's `tR` -- and
     become forced step boundaries; without them the controller finds the kinks
     itself at the cost of rejected steps.
 
@@ -230,10 +231,10 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
     fitted in, and letting it run to millions of steps only makes that slow.
 
     `inlet_table=(t, c)` replaces the grid table inside the right-hand side by a
-    sparse one (PSU's 1305 `tR` knots, say): a table on a 2 ms grid has a kink at
+    sparse one (the reference model's `tR` knots, say): a table on a 2 ms grid has a kink at
     every grid point, and an error-controlled solver must resolve each of them.
     The `inlet` argument then only sets the output grid. When given, the
-    integration is of the sparse table, which is the inlet as PSU used it.
+    integration is of the sparse table, which is the inlet as the reference model used it.
     """
     import diffrax
 

@@ -1,20 +1,19 @@
 """Reconstructing the reactor inlet from the co-fed inert tracer.
 
-**The valve schedule was never logged.** Section 1.4 of the September agenda asks PSU
-to start logging it; until they do, the only record of what entered the bed is the
-argon channel, and a reactor model that integrates from an inlet has to have one.
+**The valve schedule is not logged in the data this was written for.** Until it is,
+the only record of what entered the bed is the argon channel, and a reactor model that
+integrates from an inlet has to have one.
 
-Argon is co-fed with CO in the pulsed stream at a fixed 10:1 ratio (50% CO / 5% Ar in
-helium) and does not react, so its outlet trace is the switching function convolved
+Argon is co-fed with CO in the pulsed stream at a fixed ratio and does not react, so its outlet trace is the switching function convolved
 with the bed's own transport -- and nothing else. That makes it a direct measurement
 of the input, up to that convolution.
 
-**PSU invert the convolution by a pure time shift**, `t -> t - tau`, with tau the
-empty-bed residence time. That is exact for plug flow and approximate here (the bed
-disperses as well as delays), and it is what their published constants were fitted
-against, so it is what `method="tracer-shift"` does. A genuine deconvolution through
+**Penn State's MATLAB reactor model inverts the convolution by a pure time shift**,
+`t -> t - tau`, with tau the empty-bed residence time. That is exact for plug flow and
+approximate here (the bed disperses as well as delays), and it is what the reference
+constants were fitted against, so it is what `method="tracer-shift"` does. A genuine deconvolution through
 the dispersion operator is the obvious refinement and is deliberately not the default:
-changing the inlet changes what "reproduce PSU's fit" means, so it has to be a
+changing the inlet changes what "reproduce the reference fit" means, so it has to be a
 separate, named, hashed choice rather than an improvement applied on the way past.
 
 The tracer buys a second thing that is easy to miss. Opening the injector raises the
@@ -27,7 +26,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
-#: The implemented reconstruction methods. `tracer-shift` is PSU's. Anything else
+#: The implemented reconstruction methods. `tracer-shift` is the reference model's. Anything else
 #: must be refused rather than approximated, because the inlet is an input to every
 #: fitted constant downstream.
 METHODS = ("tracer-shift",)
@@ -52,8 +51,8 @@ def tracer_shift(tracer_time_s, tracer_fraction, target_time_s, *,
         raise ValueError("tracer reconstruction needs at least two samples")
     shifted = t - residence_time_s
     # HOLD the edge values outside the measured window instead of extrapolating.
-    # The conditioning period predates the first sample by a minute, and a cubic
-    # extrapolated across a minute is an invention; the first measured value is
+    # The conditioning period predates the first sample by a long interval, and a cubic
+    # extrapolated across it is an invention; the first measured value is
     # the only defensible statement about it. The reference does the same thing
     # by prepending t=0 carrying the first sample.
     target = np.clip(np.asarray(target_time_s, dtype=float),

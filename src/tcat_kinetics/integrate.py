@@ -7,7 +7,7 @@ whole point, because comparing mechanisms is the science rather than a
 maintenance event.
 
 Why not `discopt.mkm.solve_transient` or `fit_kinetics_transient`? Two measured
-limits, both recorded in the analysis hub's AFFILIATED-TOOLS.md:
+limits:
 
 1. `TransientRun` takes piecewise-constant inlet pressures and solves on a
    collocation mesh whose size follows the **number of input switches**. Our
@@ -100,7 +100,7 @@ def _compile_kinetic_part(mech, kinetic):
     from .mechanism import require_no_quasi_steady
 
     # The shared mass-action body reads a slot for every term; a quasi-steady
-    # reference term has none (fragile 45: k[None] broadcasts). One refusal
+    # reference term has none (k[None] broadcasts under JAX). One refusal
     # here covers compile_rhs, the DAE path, and everything built on them.
     require_no_quasi_steady(mech, "the mass-action rate body")
     n_ads = len(mech.adsorbates)
@@ -449,65 +449,66 @@ def compile_dae_rhs(mech):
 #: changes what the solver computes: that is a new solver id, never an edit.
 #: THE BUDGET IS PART OF THE SOLVER'S NAME, because changing it changes the
 #: trajectory. 6+6 was validated at `dt*k ~ 2e3` and is NOT enough at the
-#: constants these campaigns actually fit: measured 2026-09-04 on B29 at the
-#: reported per-temperature optima, the worst backward-Euler residual came back
-#: 9.06 / 3.8e-2 / 1.33 / 8.45 / 5.4e-11 at 186-220 C, against the project's own
-#: admissibility threshold of 1e-6. Four of five trajectories were not solutions
-#: of the equations.
+#: constants real campaigns actually fit: measured 2026-09-04 at the fitted
+#: per-temperature optima of a PRBS campaign, the worst backward-Euler residual
+#: came back orders of magnitude above the admissibility threshold of 1e-6 at
+#: most temperatures. Most of the trajectories were not solutions of the
+#: equations.
 #:
 #: THE CONSEQUENCE IS NOT CONFINED TO DERIVATIVES. An unconverged trajectory is
 #: free to fit the data better than any solution can, and the optimiser finds
-#: that: at 186 C the unconverged point's RSS is 11.8% BELOW the converged one
-#: at the same constants, while at 210 C the converged point is 2.7% better, so
-#: the reported optimum was not even the best available. It also explains why
-#: the AD-vs-FD audit kept disagreeing -- there is no correct derivative of a
-#: trajectory that is not a root, so the IFT tangent linearises a non-solution
-#: while finite differences probe a kink. At the ONE temperature that converged
-#: natively (220 C) the audit returns `ad-verified` with no arbitration at all.
+#: that: at one temperature the unconverged point's RSS was well BELOW the
+#: converged one at the same constants, while at another the converged point
+#: was better, so the reported optimum was not even the best available. It also
+#: explains why the AD-vs-FD audit kept disagreeing -- there is no correct
+#: derivative of a trajectory that is not a root, so the IFT tangent linearises
+#: a non-solution while finite differences probe a kink. Where the trajectory
+#: converged natively the audit returns `ad-verified` with no arbitration at all.
 #:
-#: 20+20 converges to 1e-15 at every temperature and is STABLE at 60+60 (the
-#: measured trajectories are identical), so it is a converged answer rather than
-#: a bigger number.
+#: 20+20 converges to machine precision at every temperature and is STABLE at
+#: 60+60 (the trajectories are identical), so it is a converged answer rather
+#: than a bigger number.
 NEWTON_BUDGETS = {
     "backward-euler-damped-6x6": (6, 6),
     "backward-euler-damped-20x20": (20, 20),
 }
 
-#: The higher-order gradientless solvers (PI, 2026-09-29; measured in LESSONS
-#: 59). Each is a different computation under its own hashed name.
+#: The higher-order gradientless solvers (2026-09-29). Each is a different
+#: computation under its own hashed name.
 #:
 #: `sdirk2-damped-20x40`: Alexander's two-stage SDIRK (L-stable, stiffly
 #: accurate, second order), each stage the backward-Euler step's own Newton
 #: solve, so every algebraic path (lumped, quasi-steady, equilibrated) carries
-#: over. Against an error-controlled reference on B29's measured forcing it is
-#: off by 0.08 residual sigma at the data grid where backward Euler is off by
-#: 0.91. The budget is 20 projected + 40 polish iterations, not backward Euler's
-#: 20 + 20: the second stage starts from an EXTRAPOLATED point, and at the joint
-#: CO2* child's refit endpoint 20 + 20 left a stage at 1.25e-4 where 20 + 30 and
-#: above reach 1.4e-7 (2026-09-29). A step whose stages still miss the
+#: over. Against an error-controlled reference on measured PRBS forcing it is
+#: off by a small fraction of the residual sigma at the data grid where backward
+#: Euler is off by about one sigma. The budget is 20 projected + 40 polish
+#: iterations, not backward Euler's 20 + 20: the second stage starts from an
+#: EXTRAPOLATED point, and at a reduced model's refit endpoint 20 + 20 left a
+#: stage orders of magnitude short of the certificate that 20 + 30 and above
+#: reach (2026-09-29). A step whose stages still miss the
 #: admissibility certificate, or leave the simplex, is retaken by backward Euler
 #: (`_scan_sdirk2`), so this solver never certifies worse than backward Euler.
 #:
 #: `kvaerno3-diffrax-rtol1e-3`: diffrax's Kvaerno3 (L-stable ESDIRK with an
 #: embedded error estimate) under a PID controller at rtol 1e-3, forward-mode
-#: derivatives. 0.07 sigma, backward Euler's residual cost, a 2.6x faster
-#: Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
+#: derivatives. SDIRK2's accuracy at backward Euler's residual cost, with a
+#: faster Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
 #: ODEs, and an equilibrated extent or a scaled coverage is an algebraic unknown.
 SDIRK2_SOLVER = "sdirk2-damped-20x40"
 
-#: `sdirk2-gated-20x40` (PI, 2026-10-17): the SAME scheme, caps and retake rule
+#: `sdirk2-gated-20x40` (2026-10-17): the SAME scheme, caps and retake rule
 #: as `sdirk2-damped-20x40`, with each Newton phase stopped once it has
 #: converged instead of always running to its cap: the projected phase exits at
 #: max|f| <= GATED_PROJECTED_TOL, the polish at max|f| <= GATED_POLISH_TOL, and
 #: either still stops at 20 / 40. Tangents are unchanged (`custom_root`'s IFT at
-#: the returned root). Measured on notebook 03's joint TST problem at its
-#: optimum: residual 10.5x, Jacobian 5.2x, the whole joint fit 780 -> 140 s;
-#: residual within 1e-11 relative of the capped solve at a fixed point
-#: (`WALLTIME-FLOOR-2026-10-16.md` section 12). Stopping earlier moves the last
+#: the returned root). Measured on a joint multi-temperature TST problem at its
+#: optimum: the residual, the Jacobian and the whole joint fit each several
+#: times faster, with the residual within rounding of the capped solve at a
+#: fixed point. Stopping earlier moves the last
 #: digits of the root, so this is a different computation under its own hashed
-#: name, and the two tolerances are constants of that name (fragile 47), never
+#: name, and the two tolerances are constants of that name, never
 #: knobs. A FIXED smaller budget is not the same thing: at 10x10 SDIRK2's stage
-#: gate retook different steps by backward Euler and the trace moved by 2.8e-4.
+#: gate retook different steps by backward Euler and the trace moved visibly.
 SDIRK2_GATED_SOLVER = "sdirk2-gated-20x40"
 GATED_PROJECTED_TOL = 1e-10
 GATED_POLISH_TOL = 1e-14
@@ -565,8 +566,8 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     a2 = y_n + ((1 - gamma)/gamma)(Y1 - y_n), which is y_n + (1 - gamma) h f(Y1)
     written through the stage identity so the stiff rate is never evaluated
     explicitly (TR-BDF2's trapezoid stage does evaluate it, from the old state,
-    and on a non-equilibrated surface that sent its stage to an unphysical root:
-    ~12 sigma, LESSONS 59). The FIRST step is a backward-Euler step: from a clean
+    and on a non-equilibrated surface that sent its stage to an unphysical root,
+    many residual sigma away). The FIRST step is a backward-Euler step: from a clean
     surface stage 2's starting point extrapolates outside the simplex. The forcing
     at t + gamma h is the linear interpolant of the grid samples.
 
@@ -579,8 +580,8 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     and SDIRK2 does not: on an instantaneous square-wave front at saturating
     constants its second stage converged to a root with theta_O = -0.007 and
     theta_CO2* = -0.015 (2026-09-29), a solution of the scheme and not of the
-    chemistry. On B29's measured feed no step leaves the simplex (0 of 5179 rows
-    at the 186 C optimum), so the fallback costs nothing where the data lives."""
+    chemistry. On a measured PRBS feed at a fitted optimum no step left the
+    simplex, so the fallback costs nothing where the data lives."""
     g = SDIRK2_GAMMA
     extra = (1.0 - g) / g
 
@@ -612,25 +613,25 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
 #: 2026-09-04 it passed no budget and inherited these module globals. Raising
 #: the gradientless default therefore SILENTLY CHANGED THE AXIAL SOLVER while
 #: its declared name -- `backward-euler-damped`, hashed into every axial
-#: artifact id -- stayed the same: one name, two computations, which fragile
-#: point 2 calls the worst failure available here. `tests/test_axial_golden.py`
-#: caught it on the trajectory hash.
+#: artifact id -- stayed the same: one name, two computations, which is the
+#: worst failure available here (a stale artifact under an id that looks
+#: correct). A golden-trajectory test caught it on the trajectory hash.
 #:
 #: READ THIS NARROWLY. It exists to preserve the IDENTITY of the hashed solver
 #: name `backward-euler-damped` -- to keep it meaning what it has always meant --
 #: and NOT to assert that 6+6 converges on the bed.
 #:
 #: An earlier version of this comment claimed the latter, on the evidence of the
-#: golden fixtures' certificates (1.85e-16, 1.02e-16). That is one fixture at
-#: PSU's published constants and it does not generalise: the PSU
-#: axial-dispersion session measured ELEVEN estimability cells at fitted
-#: constants where not one full fit solves the equations, certificates 1.6e-1 to
-#: 1.3e+05, and refining the grid does not rescue them (2/1/0.5/0.25 ms gives
-#: 165/110/1500/1040 -- neither falling nor monotone -- while the objective moves
-#: under 0.4%). So the bed has a non-solution attractor that a Newton budget
-#: cannot reach; that is what `kvaerno5-diffrax` and fragile 35 are for, and it
-#: is a different defect from the gradientless step's, where 6+6 -> 20+20 took
-#: the residual from 9.06 to 1e-15 and held it at 60+60.
+#: golden fixtures' certificates (at machine precision). That is one fixture at
+#: the reference model's constants and it does not generalise: an estimability
+#: sweep on the bed found fitted constants where not one full fit solves the
+#: equations, with certificates many orders above the threshold, and refining
+#: the grid does not rescue them (the certificate is neither falling nor
+#: monotone in the step while the objective barely moves). So the bed has a
+#: non-solution attractor that a Newton budget cannot reach; that is what
+#: `kvaerno5-diffrax` is for, and it is a different defect from the gradientless
+#: step's, where 6+6 -> 20+20 took the residual to machine precision and held
+#: it at 60+60.
 #:
 #: Whether the bed should keep 6+6 is that campaign's question. What this
 #: constant guarantees is only that answering it is a deliberate act with a new
@@ -644,19 +645,19 @@ AXIAL_NEWTON_BUDGET = (6, 6)
 #: solver id is for, and deleting it would strand them.
 BACKWARD_EULER_SOLVER = "backward-euler-damped-20x20"
 
-#: The default is SDIRK2 since 2026-09-29 (PI: "accuracy has been a repeated
-#: footgun in this whole project"). Backward Euler is first order, and on B29's
-#: measured feed its error at the switching fronts is 0.91 of the residual sigma
-#: -- a model-form error of the integrator's making that the fit absorbs into the
-#: constants; SDIRK2 at the same grid is 0.08 sigma for twice the cost (LESSONS 59).
+#: The default is SDIRK2 since 2026-09-29 (accuracy had been a repeated
+#: footgun). Backward Euler is first order, and on a measured PRBS feed its
+#: error at the switching fronts is close to one residual sigma -- a model-form
+#: error of the integrator's making that the fit absorbs into the constants;
+#: SDIRK2 at the same grid is an order of magnitude closer for twice the cost.
 #: Kvaerno3 is as accurate and faster per Jacobian, but its adaptive step
-#: selection makes the objective non-smooth at its tolerance: on the end-to-end
-#: B29 fit the guards found 6 of 9 columns unusable and optimality stalled at
-#: 1e-5, where SDIRK2 kept every column at 8e-9. So it stays a named alternative.
+#: selection makes the objective non-smooth at its tolerance: on an end-to-end
+#: fit the derivative guards refused most columns and optimality stalled early,
+#: where SDIRK2 kept every column. So it stays a named alternative.
 DEFAULT_SOLVER = SDIRK2_SOLVER
 
 #: The worst backward-Euler residual a trajectory may carry and still be read as
-#: a solution. Matches the threshold the axial/PSU chain already gates on.
+#: a solution. Matches the threshold the axial chain already gates on.
 NEWTON_ADMISSIBLE = 1e-6
 
 N_PROJECTED, N_POLISH = NEWTON_BUDGETS[BACKWARD_EULER_SOLVER]
@@ -753,9 +754,10 @@ def _make_step(dtheta_dt, budget=None, gate=None):
         # unrolled tangent recursion has its own stability boundary, separate
         # from backward Euler's, and past it the sensitivities grow a few tenths
         # of a percent per step -- invisible in any trajectory, e^300 over a
-        # fitting window. Measured on the B29 220 C optimum with k5 on its 1e9
-        # bound: unrolled-AD Jacobian columns reached 1e150 while central finite
-        # differences of the same prediction were O(1e-2). The IFT tangent
+        # fitting window. Measured at a fitted optimum with one constant on its
+        # upper bound: unrolled-AD Jacobian columns overflowed by over a hundred
+        # decades while central finite differences of the same prediction were
+        # small. The IFT tangent
         # inherits the primal's L-stability instead, because it is propagated by
         # the same (I - dt J)^{-1} that damps the state. The IFT is only honest
         # if the primal actually IS a root -- which is what the convergence of
@@ -888,7 +890,7 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     from the SAME integration: a fitter that gates every trial point on the
     certificate used to integrate each trajectory twice, once for the trace and
     once for the certificate -- half the cost of every joint residual (measured
-    2026-10-16, `WALLTIME-FLOOR-2026-10-16.md`). The default keeps the program
+    2026-10-16). The default keeps the program
     that every golden was recorded on, unchanged.
 
     A mechanism with quasi-equilibrated steps takes the DAE path
@@ -1189,7 +1191,7 @@ def _make_quasi_steady_step(parts, n_q, budget=None, gate=None):
     """One backward-Euler step with the quasi-steady species' ln w as unknowns.
 
     Unknowns ``x = [theta_s, z]``, z = ln w (positive by construction, the
-    fragile 52 rule for a quantity that must stay positive). Rows: the
+    log-variable rule for a quantity that must stay positive). Rows: the
     backward-Euler balance of every remaining adsorbate; for each quasi-steady
     ADSORBATE its balance times dt (an extent, so the certificate reads in
     coverage units); for the vacancy the site balance sum(theta_s) - 1. These
@@ -1202,9 +1204,9 @@ def _make_quasi_steady_step(parts, n_q, budget=None, gate=None):
     Where the vacancy is NOT quasi-steady it is carried too, as one more
     unknown z_v = ln theta_v with the site balance exp(z_v) + sum theta_s = 1
     as a row (`_make_rational_step`'s trick). Measured 2026-09-29: vanishing O*
-    on the merged 186 C fit at its refit point (k1 at the 8.5 cap, a free
-    vacancy of ~1e-6) with the vacancy as a remainder gave a certificate of
-    6.5e62 -- every O* producer carries theta_v, and a remainder of order 1e-6
+    on a reduced fit at its refit point (an adsorption constant at its cap, a
+    nearly saturated surface) with the vacancy as a remainder gave a certificate
+    that overflowed -- every O* producer carries theta_v, and a tiny remainder
     is where Newton on the coverages cannot resolve it. In log it is ordinary.
 
     A clean surface is not on the manifold when the vacancy is quasi-steady
@@ -1399,9 +1401,9 @@ def _compile_kvaerno3_integrator(mech):
     backward-Euler step reads the right-hand sample; an error-controlled solver
     needs a function of time). The certificate is 0 for a successful, finite
     solve and +inf otherwise, so the fitters' 1e-6 gate reads it unchanged; an
-    error-controlled solver's rejected steps are cost, not failure (fragile 35),
-    and a failed stage solve can leave `sol.result` successful with NaN output
-    (fragile 38), hence the finiteness test. Forward-mode derivatives
+    error-controlled solver's rejected steps are cost, not failure,
+    and a failed stage solve can leave `sol.result` successful with NaN output,
+    hence the finiteness test. Forward-mode derivatives
     (`diffrax.ForwardMode`), which is what every fitter here takes.
     """
     import diffrax

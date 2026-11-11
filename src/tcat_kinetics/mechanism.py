@@ -80,7 +80,7 @@ class Mechanism:
         Empty for every mechanism the tree fitted before 2026-09-28. Everything
         that reads a step's `forward_index` / `reverse_index` branches on this
         FIRST: an equilibrated step has neither, and under JAX ``k[None]``
-        broadcasts instead of raising (fragile 45), so a consumer that forgets
+        broadcasts instead of raising, so a consumer that forgets
         computes a different model with no error. `require_kinetic_steps` is
         the refusal to call.
         """
@@ -462,7 +462,7 @@ def require_no_quasi_steady(mech: "Mechanism", where: str) -> None:
     """Refuse a mechanism with a quasi-steady species, naming the caller.
 
     Its reference terms have no constant slot (`forward_index` is None), and
-    under JAX ``k[None]`` BROADCASTS instead of raising (fragile 45), so any
+    under JAX ``k[None]`` BROADCASTS instead of raising, so any
     slot reader that did not refuse would integrate a different model under
     the same specification id. Only `integrate`'s quasi-steady path reads it.
     """

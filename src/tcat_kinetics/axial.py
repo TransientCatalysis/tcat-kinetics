@@ -3,11 +3,12 @@
 The differential treatment in `integrate.py` has no reactor in it: the catalyst is
 taken to see the measured outlet composition, the gas is an input rather than a
 state, and the observable is a per-site rate times a fitted scale. That is a
-defensible low-conversion approximation and it is what this spoke has fitted so far.
-It is not what PSU fitted, and the M3 milestone is stated against *their* constants.
-A rate constant fitted under a differential model is not the same quantity as one
-fitted under a dispersed plug-flow model, so without this module the milestone cannot
-be evaluated -- any discrepancy is unattributable between our fit and our reactor.
+defensible low-conversion approximation. It is not what the reference analysis
+fitted: this bed model and its closures are a port of Penn State's MATLAB reactor
+model, whose constants are the comparison target. A rate constant fitted under a
+differential model is not the same quantity as one fitted under a dispersed plug-flow
+model, so without this module that comparison cannot be made -- any discrepancy is
+unattributable between the fit and the reactor model.
 
     eps dC_i/dt = D_L,i d2C_i/dz2 - d(u C_i)/dz + rho_bed sum_j nu_ij r_j
         dtheta/dt = (1/Ct) sum_j nu_aj r_j                    at every node
@@ -19,8 +20,8 @@ Both halves are chosen against a measured failure, not by preference.
 L-stable, and on the stiff surface modes its amplification factor tends to -1, so the
 fast coverages ring instead of relaxing and the Newton solve diverges. That argument
 is about the *surface*. On the transport half it inverts. Backward Euler applied to
-advection carries a numerical diffusion of ``u^2 dt / 2``, and on the B29 bed at the
-50 ms data grid that is **5.7x the physical dispersion** -- the model would quietly
+advection carries a numerical diffusion of ``u^2 dt / 2``, and on a dilute lab bed at
+the data grid's step that is **several times the physical dispersion** -- the model would quietly
 become a smeared CSTR, producing a plausible fit for a reason that has nothing to do
 with the bed. Crank-Nicolson has none: it is non-dissipative, so `dt` is set by
 accuracy rather than by a numerical-diffusion floor.
@@ -34,8 +35,8 @@ formed once, outside the optimiser, and every timestep of every function evaluat
 a matrix-vector product against a cached array. Nothing about it depends on a fitted
 constant. What remains per step is `n_nodes` independent surface Newton solves, which
 `vmap` handles as one batched operation. The velocity is not really constant -- the
-injector pulse changes the total flow by about 7% -- so the difference is carried
-explicitly, as a correction to a term whose own timescale is 57 ms. That is not stiff
+injector pulse changes the total flow by several percent -- so the difference is carried
+explicitly, as a correction to a term whose own timescale is the bed transit time. That is not stiff
 and does not need to be inside the implicit solve.
 
 Everything stays inside `lax.scan` with fixed iteration counts because `fit.py`,
@@ -68,8 +69,8 @@ CONVECTION_SCHEMES = ("upwind2", "upwind1", "centred")
 #:
 #: `psu` reproduces the reference exactly, INCLUDING its dropped convection term at
 #: node n -- which leaves that cell without an outflow and so does not conserve mass
-#: there. It is the default because reproducing PSU's constants requires reproducing
-#: PSU's discretisation, and a silent correction would make the comparison meaningless.
+#: there. It is the default because reproducing the reference model's constants requires
+#: reproducing its discretisation, and a silent correction would make the comparison meaningless.
 #: `convective` keeps the upwind outflow and is the defensible one. The difference is
 #: measured, not argued: see tests/test_axial.py.
 OUTLET_CLOSURES = ("psu", "convective")
@@ -82,7 +83,7 @@ class Bed:
     This is experiment metadata, not model choice -- it belongs to the dataset, and
     the `bed` block added to the protocol schema on this branch is where it comes
     from. None of it existed in any tcat record before: the numbers lived only in
-    PSU's MATLAB drivers.
+    the reference MATLAB drivers.
     """
 
     length_m: float
@@ -361,11 +362,11 @@ def simulate_tracer(bed: Bed, grid: AxialGrid, inlet, dt: float, *,
 #:
 #: `psu-variable` reproduces the reference: opening the injector raises the total
 #: molar flow, so the velocity rises with it and each species is additionally
-#: convected by the resulting expansion gradient. On B29 that is about a 7% swing,
-#: and it lands hardest on oxygen -- the most abundant species, and the one whose
-#: inlet is diluted by the pulse rather than driven by it.
+#: convected by the resulting expansion gradient. On a pulsed-injector rig that is a
+#: swing of several percent, and it lands hardest on oxygen -- the most abundant
+#: species, and the one whose inlet is diluted by the pulse rather than driven by it.
 #:
-#: `frozen` holds the velocity at its feed value. Cheaper, and wrong by that 7%.
+#: `frozen` holds the velocity at its feed value. Cheaper, and wrong by that swing.
 #: Kept because it isolates how much of the fit depends on the correction.
 VELOCITY_MODES = ("psu-variable", "frozen")
 
@@ -625,7 +626,7 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
 def clean_bed(mech, grid: AxialGrid):
     """A bed at rest: clean surface everywhere, no gas anywhere.
 
-    The reference starts here too and then feeds 60 s of steady inlet before the
+    The reference starts here too and then feeds a period of steady inlet before the
     measured window, so the initial condition is conditioned away rather than fitted.
     """
     return (jnp.zeros((grid.n_nodes, len(mech.adsorbates))),
@@ -712,16 +713,16 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
     """The quasi-steady-gas axial integrator: march coverages, SOLVE the gas.
 
     The cqbax reduction with the roles swapped. It was written on the premise
-    that the gas transits the bed in ~60 ms while the coverages relax over
-    SECONDS, so the gas is the fast state to eliminate. **That premise is false on
-    this bed, and it is why this solver is a measured null** (17-75% of range, not
-    shrinking with dt; `test_the_qss_gas_solver_is_the_measured_null_it_claims_to_be`).
-    Measured 2026-09-27 on PSU's saved B29 186 C trajectory
-    (`tcat-campaign-coox/demo/runs/reconcile_2026-09-27.py`): the surface modes at
-    fixed gas relax in 1-23 ms; the slowest coupled gas-surface mode of a lumped
-    node is ~0.12 s; the site inventory fills in ~8 ms at the CO feed rate; and
-    theta_CO* finishes rising (0.28-0.39 s) BEFORE the inlet CO edge does
-    (0.45-0.90 s). The coverages are slaved to their gas; what is slow is the
+    that the gas transits the bed in tens of milliseconds while the coverages
+    relax over SECONDS, so the gas is the fast state to eliminate. **That premise
+    is false on the bed it was written for, and it is why this solver is a measured
+    null** (errors of tens of percent of range, not shrinking with dt;
+    `test_the_qss_gas_solver_is_the_measured_null_it_claims_to_be`).
+    Measured 2026-09-27 on a reference trajectory of that bed: the surface modes
+    at fixed gas relax in milliseconds; the slowest coupled gas-surface mode of a
+    lumped node is about a tenth of a second; the site inventory fills in
+    milliseconds at the CO feed rate; and theta_CO* finishes rising BEFORE the
+    inlet CO edge does. The coverages are slaved to their gas; what is slow is the
     inlet edge. So eliminating the gas throws away the coupling that sets the
     response, and the reduction worth trying is the cqbax direction after all
     (eliminate the fast surface, march the gas). Kept because the null is
@@ -736,20 +737,20 @@ def compile_axial_qss_integrator(mech, bed: Bed, grid: AxialGrid, operators: dic
     - **No Courant limit.** Nothing advects in time, so dt is set by surface
       accuracy alone -- 10-25x fewer steps than the transient-gas integrator at
       the same fidelity of the fitted channels.
-    - **The stiff gas timescale is gone from the march.** The 57 ms transit no
+    - **The stiff gas timescale is gone from the march.** The bed transit no
       longer constrains anything; it is resolved exactly, in space, every step.
 
     The gas the surface sees lags one step behind the coverages (the coverages
     step against the previous instant's profile, then the profile is re-solved).
     The lag error scales with dt times the RATE OF CHANGE of the gas, which is
-    set by the inlet's band limit -- at dt = 25 ms against a 284 ms-limited
-    signal it is second-order small, and it is MEASURED against the transient
+    set by the inlet's band limit -- at a step well inside the instrument's scan
+    cycle it is second-order small, and it is MEASURED against the transient
     integrator in the tests rather than argued here.
 
     Velocity is FROZEN at the feed value in this mode (the expansion correction
-    is what makes the full model nonlinear in c). On B29 that costs ~4% of the
-    OXYGEN response and 0.2-0.9% on the fitted channels; the fits exclude
-    oxygen. A lagged-velocity refinement is the natural next step if that ever
+    is what makes the full model nonlinear in c). On the bed it was measured on
+    that costs a few percent of the OXYGEN response and under one percent on the
+    fitted channels; the fits exclude oxygen. A lagged-velocity refinement is the natural next step if that ever
     binds.
     """
     import jax
@@ -882,11 +883,11 @@ def compile_axial_lincn_integrator(mech, bed: Bed, grid: AxialGrid,
 
     The measured verdict on the full quasi-steady-gas reduction
     (`compile_axial_qss_integrator`) is that it is too crude for this data: the
-    bed's 57-100 ms holdup reaches the record as a PHASE shift -- the tracer
+    bed's holdup reaches the record as a PHASE shift -- the tracer
     reconstruction itself displaces the inlet by one residence time -- and a
     band-limit argument about amplitudes does not license deleting a delay.
-    Its errors are dt-independent (17% of range on CO, ~75% on CO2), and the
-    tests keep that number honest.
+    Its errors are dt-independent (tens of percent of range on the fitted
+    channels), and the tests keep that verdict honest.
 
     What the linearity insight does buy is this integrator. At fixed coverages
     every rate is affine in the gas activities (`gas_affine_terms`), so gas

@@ -13,8 +13,8 @@ functions. The adsorbate enthalpies and entropies are therefore FITTED, not
 looked up -- `adsorbate_free_energies` solves them back out per run, and
 `adsorbate_thermochemistry` regresses dH and dS across a campaign's
 temperatures. An independently measured adsorption enthalpy then becomes a
-CHECK on the fit (the M9 "correlating with an independently measured catalyst
-property"), not a prerequisite for running it.
+CHECK on the fit (a correlation with an independently measured catalyst
+property), not a prerequisite for running it.
 
 TWO GAS-PHASE SOURCES, NOT ONE. A reference network or compilation gives
 formation enthalpies at a reference temperature; it does not give absolute
@@ -61,7 +61,7 @@ SOURCE_TAG = "gas-thermo-codata-shomate-2026-08-25"
 #: Standard pressure for K_p (Pa). CODATA/NIST tabulate at 1 bar.
 STANDARD_PRESSURE_PA = 1.0e5
 
-#: Default reactor pressure (Pa): the PSU PRBS reactor runs at ambient.
+#: Default reactor pressure (Pa): the PRBS reactor this was written for runs at ambient.
 AMBIENT_PRESSURE_PA = 101325.0
 
 T_REF = 298.15
@@ -130,8 +130,8 @@ MOLAR_MASS = {"CO": 28.0101, "O2": 31.9988, "CO2": 44.0095, "Ar": 39.948,
 #: measures it: the manifest gives a site density per unit MASS, and converting
 #: that to a density per unit AREA needs a specific surface area this campaign
 #: never reported. 1e-19 m^2 is ~10 A^2, the conventional single-site area, and
-#: it is what puts the collision-limited ceiling at the 10^8.1-8.4 this project
-#: already published. A specification may override it; the value it used is
+#: it is what puts the collision-limited ceiling near 10^8 on the tree's own
+#: rate basis. A specification may override it; the value it used is
 #: part of what its fit means, so it is recorded in the spec rather than here.
 SITE_AREA_M2 = 1.0e-19
 
@@ -176,7 +176,7 @@ def _coefficients(species: str, temperature_K: float) -> dict:
 
     Shomate coefficients are fitted per interval and extrapolation past an
     interval boundary is silent and wrong -- the polynomial keeps returning
-    plausible numbers. The CO-oxidation campaign (459-514 K) sits comfortably
+    plausible numbers. CO-oxidation temperatures sit comfortably
     inside every range here; propane ODH temperatures may not, which is exactly
     when this refusal earns its keep.
     """

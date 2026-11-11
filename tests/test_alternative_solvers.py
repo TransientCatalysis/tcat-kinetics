@@ -1,4 +1,4 @@
-"""The alternative gradientless solvers and the pulse window (2026-09-29, LESSONS 59).
+"""The alternative gradientless solvers and the pulse window (2026-09-29).
 
 SDIRK2 and Kvaerno3 are second- and third-order L-stable schemes beside the
 first-order backward Euler: on a switching feed both must sit closer to an
@@ -69,7 +69,7 @@ def test_a_higher_order_solver_sits_closer_to_the_reference_than_backward_euler(
     err_alt = np.max(np.abs(np.asarray(alt)[20:] - ref[20:]))
     # SDIRK2 at the grid: second order, well inside backward Euler. Kvaerno3 at rtol 1e-3
     # controls a RELATIVE error of 1e-3 on coverages of order one: better, not by a
-    # fixed factor (2.3x here; 13x in residual sigma on B29's measured feed, LESSONS 59)
+    # fixed factor (about 2x here; much more, in residual sigma, on a measured PRBS feed)
     factor = 3.0 if solver == it.SDIRK2_SOLVER else 1.0
     assert err_alt < err_be / factor, (err_alt, err_be)
 
@@ -84,7 +84,7 @@ def test_the_alternative_solvers_differentiate_forward_mode_and_agree_with_finit
     J = np.asarray(jax.jacfwd(resid)(p))
     assert np.isfinite(J).all()
     # An error-controlled solver's output moves with its step selection at the level of
-    # its tolerance, so a 1e-5 finite difference measures that noise over h (fragile 42):
+    # its tolerance, so a 1e-5 finite difference measures that noise over h:
     # compare at a step where the change in the solution dominates it.
     h = 1e-5 if solver == it.SDIRK2_SOLVER else 1e-2
     for j in (0, 2, 6):

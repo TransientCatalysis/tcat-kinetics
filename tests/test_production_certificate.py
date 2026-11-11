@@ -2,8 +2,8 @@
 
 A joint fit gates every trial point on the integrator's certificate. Until
 2026-10-17 it read the trace through `production` and the certificate through
-`integrate`, integrating each trajectory twice (half of every joint residual,
-`WALLTIME-FLOOR-2026-10-16.md`). The combined call is only an optimisation if
+`integrate`, integrating each trajectory twice (half of every joint residual).
+The combined call is only an optimisation if
 both outputs are the ones the two calls gave: the trace BIT FOR BIT, the
 certificate EXACTLY. "Agrees to tolerance" would let a fused program move a fit's
 optimum in the last bits and call it the same solver. Every compile path is

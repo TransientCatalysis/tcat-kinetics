@@ -25,7 +25,7 @@ import numpy as np
 #: of a run, and the simultaneous transcription needs it as much as the fitter does.
 #: Which channels each fitting mode scores. Oxygen is deliberately absent from
 #: both: the reference implementation carries it in the residual with a zero
-#: weight (WO2 = ... * 0 in objlqsf.m), i.e. PSU fit CO and CO2 only, and this
+#: weight (WO2 = ... * 0 in objlqsf.m), i.e. it fits CO and CO2 only, and this
 #: module makes that choice explicit rather than inherited.
 FIT_CHANNELS = {"co2": ("CO2",), "co-and-co2": ("CO", "CO2")}
 
@@ -71,7 +71,7 @@ def constant_bounds(mech):
 #: really unknown, though -- it is catalyst mass times site density over molar
 #: flow, and only the site density is uncertain. So it is bounded by physics.
 #:
-#: For this campaign the computed value is 10^-3.8 (see `physical_log10_scale`).
+#: The computed value for a given bed comes from `physical_log10_scale`.
 #: These bounds allow a hundredfold error in the site density either way, which
 #: is far more than any plausible chemisorption uncertainty, and still keeps the
 #: fit out of the degenerate region.
@@ -187,8 +187,8 @@ def resample(t, values, dt):
     """Put an irregularly sampled channel on a uniform grid.
 
     Necessary because the integrator takes a fixed step, and honest because the
-    source really is irregular: the MS cycle wanders between 277 and 359 ms
-    against a 280 ms nominal. Linear interpolation, which is what the reference
+    source really is irregular: the MS cycle wanders around its nominal
+    period. Linear interpolation, which is what the reference
     notebook uses.
     """
     t = np.asarray(t, dtype=float)
@@ -227,7 +227,7 @@ def _make_residual(mech, run, censoring="ignore", solver=None):
 
     WHEN THIS IS A NO-OP, which is worth knowing before reaching for it. The
     one-sided residual differs from the plain one only where the model predicts
-    BELOW the bound. For the PSU CO-oxidation data the bound is exactly zero and
+    BELOW the bound. For the CO-oxidation data this was written on the bound is exactly zero and
     the irreversible mechanism's CO2 production is a rate constant times a
     non-negative coverage, so the prediction is never below it and the two
     treatments coincide exactly. The consequence is not a limitation of this code
@@ -383,7 +383,7 @@ def read_table(directory: Path) -> dict[str, np.ndarray]:
         raise ValueError(f"{csvs[0]} has no data rows")
     # An empty cell becomes NaN, not zero. One campaign's export carries no
     # elapsed clock at all, and zero is a perfectly plausible timestamp -- so
-    # coercing the gap would put 33,000 simultaneous samples at t = 0 rather
+    # coercing the gap would put every sample of the run at t = 0 rather
     # than failing or propagating.
     return {
         name: np.array([float(r[name]) if r[name] not in ("", None) else np.nan
@@ -453,9 +453,9 @@ def window(run, start_time=None, end_time=None, *, buffer_s=PULSE_BUFFER_S):
     dead time before the first forcing pulse carries no information about the
     constants (the CO2 signal is flat there) and scoring it only inflates the
     sample count, which is why the notebooks start just before the first rising
-    edge (`pulse_edges` finds it). Measured 2026-09-29 on B29 at 186 C: nine
-    pulses keep every constant of the reduced five-constant model identifiable
-    at about half the cost of the full record (LESSONS 59).
+    edge (`pulse_edges` finds it). Measured 2026-09-29 on PRBS data: a window
+    of several pulses keeps every constant of a reduced model identifiable at
+    a fraction of the cost of the full record.
 
     The buffer washes out a clean-surface start. Before the first pulse the
     surface relaxes under a constant feed, so 5 s is ample; a start_time in the
@@ -496,11 +496,11 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     them cover. This used to be one `resample` call per channel, each building
     its own grid from its own first stamp -- so index `i` meant a DIFFERENT
     absolute time in each column, and the fitted channel sat against the driving
-    ones with a constant offset equal to the mass-stagger. On this campaign that
-    is 0.1135 s between CO2 and CO, and it is not a rounding error: measured
-    2026-08-31 at a fixed parameter vector on a 9 s window, rolling the observed
-    channel back by the 2 samples the stagger amounts to took CO2 R2 from 0.688
-    to 0.834, with a sharp peak there and nowhere else. Every differential fit
+    ones with a constant offset equal to the mass-stagger. That is a tenth of a
+    second or so between two masses of one scan, and it is not a rounding error:
+    measured 2026-08-31 at a fixed parameter vector on a short window, rolling the
+    observed channel back by the samples the stagger amounts to raised the CO2
+    R2 markedly, with a sharp peak there and nowhere else. Every differential fit
     in this tree was absorbing that lag into its rate constants.
 
     The axial path never had this: `axial_fit.axial_run_from` keeps each
@@ -555,19 +555,19 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     # entry per measurement and the model can be interpolated down to it.
     #
     # Resampling the fitted channel up onto the grid instead -- which this did
-    # until 2026-09-03 -- has two consequences, both measured on B29. (a) The
-    # objective becomes a function of `dt`: at dt=0.05 a 933-sample run scores
-    # 5,268 residual points and at dt=0.01 it scores 26,340, so refining the step
-    # changes what is being minimised rather than only how accurately it is
-    # integrated. That is why the fitted constants moved a median 1.5 decades
-    # across a dt sweep while mean R2 moved 0.007. (b) Replicating each datum ~m
-    # times leaves s^2 alone but scales J^T J by m, so every standard error came
-    # out sqrt(m) too small -- 2.4x at dt=0.05, 5.3x at dt=0.01.
+    # until 2026-09-03 -- has two consequences, both measured on real PRBS runs.
+    # (a) The objective becomes a function of `dt`: a finer step scores
+    # proportionally more residual points from the same samples, so refining the
+    # step changes what is being minimised rather than only how accurately it is
+    # integrated. That is why the fitted constants moved by more than a decade
+    # across a dt sweep while the fit quality barely moved. (b) Replicating each
+    # datum ~m times leaves s^2 alone but scales J^T J by m, so every standard
+    # error came out sqrt(m) too small -- a factor of several at the steps used.
     #
-    # The companion notebook had this right from the start, and so does this
-    # tree's own axial path (`axial_fit.axial_run_from`). The one-grid rule of
-    # fragile point 25 is UNCHANGED and still load-bearing: it is about the
-    # DRIVING channels sharing a clock with each other, which they still do.
+    # The axial path (`axial_fit.axial_run_from` in tcat-fit) had this right from
+    # the start. The one-grid rule above is UNCHANGED and still load-bearing: it
+    # is about the DRIVING channels sharing a clock with each other, which they
+    # still do.
     t_obs, v_obs = present[observed_species]
     inside = (t_obs >= grid[0]) & (t_obs <= grid[-1])
     if inside.sum() < 16:
@@ -646,8 +646,8 @@ def bed_from(document: dict):
 
     Sibling of `temperature_K`: same document, one key over. The bed block was
     added to the protocol schema precisely because a reactor model cannot run
-    without it and the numbers previously existed only inside PSU's analysis
-    code -- so its absence here is a data gap to be named, not defaulted around.
+    without it and the numbers previously existed only inside the reference
+    analysis code -- so its absence here is a data gap to be named, not defaulted around.
     """
     from . import axial
 
@@ -688,9 +688,9 @@ def axial_conditions(document: dict) -> dict:
     """Everything `axial.build_operators` and `inlet.reconstruct` need.
 
     NAMING TRAP, recorded where the code lives: the workbook's -- and therefore
-    the record's -- `total_flow_sccm` is the CARRIER flow (PSU's QN, 100 sccm).
-    The flow through the bed is carrier + injector, which is what the fixture's
-    QT = 107.53 sccm confirms. Renaming the record field would misstate what the
+    the record's -- `total_flow_sccm` is the CARRIER flow (the reference model's QN).
+    The flow through the bed is carrier + injector, which is what the reference
+    model's QT confirms. Renaming the record field would misstate what the
     workbook says; converting here keeps the record honest and the model right.
     """
     base = document.get("protocol", {}).get("base_conditions", {})
@@ -714,11 +714,11 @@ def axial_conditions(document: dict) -> dict:
         "injector_mol_frac": injector_mol_frac,
         "carrier": base.get("carrier", "He"),
         # SECOND TRAP, same origin: `feed_mol_frac` mixes two conventions. The
-        # steady species' value (O2: 0.2) is the CARRIER stream's own fraction --
-        # PSU's fO2, straight from the workbook -- while the tracer's (Ar: 0.0035)
-        # is the measured MIXED-feed fraction, fAr x QS/QT. The fixture confirms
-        # both readings (yO2 feed = 0.186 = 0.2 x 100/107.5; yAr = 0.0035). So the
-        # carrier composition is taken verbatim, not re-inflated.
+        # steady species' value (O2) is the CARRIER stream's own fraction --
+        # the reference model's fO2, straight from the workbook -- while the
+        # tracer's (Ar) is the measured MIXED-feed fraction, fAr x QS/QT. The
+        # reference trajectory confirms both readings. So the carrier
+        # composition is taken verbatim, not re-inflated.
         "carrier_mol_frac": {
             name: value for name, value in feed_mol_frac.items()
             if name not in injector_mol_frac

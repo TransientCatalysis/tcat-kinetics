@@ -13,13 +13,13 @@ is for. The `recorded` and `reconstructed` forms describe what already happened
 and cannot be proposed.
 
 The square wave is smoothed by a first-order mixing lag before it reaches the
-catalyst. The reference notebook found that driving the model with an idealized
-square wave capped its fit against measured data at R^2 ~ 0.5, because the real
+catalyst. The reference analysis found that driving the model with an idealized
+square wave capped the quality of its fit against measured data, because the real
 inlet is smeared by upstream mixing; a design computed against an unsmeared wave
 would overestimate the high-frequency information the reactor can actually
-deliver. The default lag (1.4 s) is the gas-mixing time constant the reference
-notebook extracted from this reactor's measured CO response -- a PROTOTYPE value
-recorded in every design report, to be replaced by a Rioux-lab measurement.
+deliver. The default lag is a gas-mixing time constant of the order the reference
+analysis extracted from a measured CO response -- a PROTOTYPE value
+recorded in every design report, to be replaced by a measurement on the rig in use.
 """
 
 from __future__ import annotations

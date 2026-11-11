@@ -34,7 +34,7 @@ PATHS = [("plain", _plain), ("equilibrated", _equilibrated), ("lumped", _lumped)
 
 #: How close the gated trajectory must sit to the capped one. Both are roots of the
 #: same stage equations to ~1e-14; what separates them is where each stopped.
-#: SDIRK2 is off by ~0.08 residual sigma at the data grid (LESSONS 59), so 1e-8
+#: SDIRK2 is off by a small fraction of a residual sigma at the data grid, so 1e-8
 #: relative is many orders inside the scheme's own error.
 TRACE_RTOL = 1e-8
 
