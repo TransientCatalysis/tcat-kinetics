@@ -13,6 +13,7 @@ fits.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -26,12 +27,17 @@ from tcat_kinetics import inlet as inl
 from tcat_kinetics import mechanism as mech_mod
 from tcat_kinetics import transport as tr
 
-FIXTURE = Path(__file__).parent / "fixtures" / "psu_b29_t186.npz"
+#: The reference trajectory is another group's unpublished result, so it is not in this
+#: repository. Whoever holds it points TCAT_AXIAL_REFERENCE at the file; without it these
+#: tests are skipped BY NAME below, never passed.
+FIXTURE = Path(os.environ.get("TCAT_AXIAL_REFERENCE")
+               or Path(__file__).parent / "fixtures" / "psu_b29_t186.npz")
 SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
 
 pytestmark = pytest.mark.skipif(
     not FIXTURE.exists(),
-    reason=f"PSU reference fixture not built; run scripts/make_psu_reference.py",
+    reason="the external axial reference trajectory is not distributed with this repository; "
+           "set TCAT_AXIAL_REFERENCE to its path to run these tests",
 )
 
 #: Which saved field is which species' outlet. PSU's names are not obvious: `CO2f`
