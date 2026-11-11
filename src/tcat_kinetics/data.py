@@ -429,7 +429,7 @@ def applied_correction_refs(document: dict) -> set[str]:
 #: Seconds of the pre-pulse feed simulated, not scored, before the first pulse
 #: of a windowed run: the surface starts clean at the window's first row and
 #: relaxes to its pre-pulse state (adsorption under the O2 feed is complete in
-#: well under a second at every B29 temperature). A constant of the window,
+#: well under a second at the temperatures fitted so far). A constant of the window,
 #: hashed through the tool's `pulses` parameter.
 PULSE_BUFFER_S = 5.0
 

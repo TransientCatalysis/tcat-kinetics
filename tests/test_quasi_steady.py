@@ -30,7 +30,7 @@ IRREV = SPECS / "model-spec-co-ox-irreversible.json"
 
 pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
-#: Near the B29 186 C optimum of the merged eight-constant fit, softened so the
+#: Near a fitted optimum of a merged eight-constant mechanism, softened so the
 #: parent is cheap: the vacancy is small and O* is nearly absent, which is the
 #: regime that asked for both limits.
 PARENT_LOG10 = {"k1": 4.7, "k_1": 0.98, "k2": 3.4, "k_2": 1.07, "k3": 1.9, "k_3": 8.0,
