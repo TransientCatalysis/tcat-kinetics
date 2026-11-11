@@ -31,7 +31,10 @@ name; for a mechanism without such steps nothing changed, bit for bit
 transcription and thermodynamic closure **refuse** an equilibrated step by name
 (`mechanism.require_kinetic_steps`) rather than run it forward-only, which is what the parser
 silently did before 2026-09-28. The cross-check is the large-rate limit of the parent
-mechanism (`tests/test_equilibrated.py`), since discopt cannot integrate the child.
+mechanism (`tests/test_equilibrated.py`), since discopt cannot integrate the child. Each
+step's Newton solve starts from the previous solution, not from an explicit step through
+the kinetic steps: where the algebraic system has more than one root, that is what keeps
+the child on its parent's branch.
 
 ## Contract
 

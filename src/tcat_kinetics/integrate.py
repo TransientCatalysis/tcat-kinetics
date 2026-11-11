@@ -781,23 +781,23 @@ def _project(theta):
     return jnp.where(total > 1.0, theta / total, theta)
 
 
-#: The vacancy the DAE predictor keeps: the projected guess is scaled onto
-#: ``sum theta <= 1 - margin`` rather than onto the simplex edge. Measured
-#: 2026-09-29 on the reversible-full spec with S2 and S3 equilibrated from a
-#: clean surface at k1 = 10^6.6: the explicit predictor puts 2800 monolayers
-#: of CO* on the surface, `_project` rescales that onto theta_v = 0 EXACTLY,
-#: and on that edge the S3 row (K3 theta_O2* theta_v - theta_O^2) has no
-#: derivative in any unknown -- every factor of both sides is zero -- so the
-#: first Newton Jacobian is singular and the trajectory is NaN from step 1 at
-#: every K3 tried (1e-12.6 to 1e2). One part in a thousand of vacancy at the
-#: guess is enough for Newton; the polish phase is unprojected and the root it
-#: converges to is the same, so this changes where a solve STARTS and never
-#: what it means. Mass-action steps keep `_project`, bit for bit.
+#: The vacancy the DAE solve keeps while it globalises: the start and every
+#: projected iterate are scaled onto ``sum theta <= 1 - margin`` rather than
+#: onto the simplex edge. Measured 2026-09-29 on the reversible-full spec with
+#: S2 and S3 equilibrated from a clean surface at k1 = 10^6.6: a start that
+#: `_project` rescales onto theta_v = 0 EXACTLY sits on an edge where the S3
+#: row (K3 theta_O2* theta_v - theta_O^2) has no derivative in any unknown --
+#: every factor of both sides is zero -- so the first Newton Jacobian is
+#: singular and the trajectory is NaN from step 1 at every K3 tried (1e-12.6
+#: to 1e2). One part in a thousand of vacancy is enough for Newton; the polish
+#: phase is unprojected and the root it converges to is the same, so this
+#: changes where a solve GOES and never what it means. Mass-action steps keep
+#: `_project`, bit for bit.
 DAE_VACANCY_MARGIN = 1e-3
 
 
 def _project_dae(theta):
-    """`_project` with a positive vacancy: the DAE predictor's globalisation."""
+    """`_project` with a positive vacancy: the DAE solve's globalisation."""
     theta = jnp.clip(theta, 0.0, 1.0)
     total = jnp.sum(theta)
     cap = 1.0 - DAE_VACANCY_MARGIN
@@ -827,11 +827,37 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     The system is square, so `custom_root` and its implicit-function-theorem
     tangent are used unchanged; the tangent solve is on the augmented Jacobian.
 
-    The extent of the PREVIOUS step seeds the predictor: on a slowly varying
-    forcing the multiplier barely moves, and the projected phase does the rest.
-    A clean surface is not on the equilibrium manifold; backward Euler's first
-    step resolves that (it is L-stable, the algebraic variable jumps), and the
-    certificate says whether it converged.
+    **The solve starts from the previous solution** -- the coverages the step
+    starts from and the extents of the step before -- and NOT from an explicit
+    Euler step through the kinetic steps, which is what the mass-action step
+    uses and what this one used until 2026-11-11. Beside an equilibrated step
+    an explicit step is not a prediction, and the Newton solve it started
+    converged, with a clean certificate, to roots that are not the parent's
+    limit. Two measured cases on a three-step Langmuir-Hinshelwood CO
+    oxidation (CO adsorption, dissociative O2 adsorption, surface reaction):
+
+    * CO adsorption equilibrated, from a clean surface. The explicit step put
+      most of a monolayer of O* on a surface that the equilibrated CO* should
+      already have covered; Newton then converged to a root just OUTSIDE the
+      simplex (theta_CO* and the vacancy slightly negative, theta_O* slightly
+      above one) and the trajectory stayed on the oxygen-covered surface, rate
+      zero, where the six-constant parent at the same constants sits on the
+      CO-covered reactive branch.
+    * The surface reaction equilibrated (K theta_CO* theta_O* = y theta_v^2, a
+      constraint with two branches), CO adsorption kinetic and fast. At a
+      falling CO front the explicit step through the fast adsorption emptied
+      the surface of CO*, and the solve crossed to the other branch in one
+      step, again through a root with a negative vacancy.
+
+    The previous solution is on the branch the trajectory is on, which is the
+    whole of what a start has to be: the residual and the budget are unchanged,
+    so a solve that reached the parent's limit before reaches the same root,
+    and this changes where a solve STARTS and never what it means. From a
+    clean surface the start is the clean surface, where `compile_dae_rhs` has
+    already required the augmented Jacobian to be nonsingular. A clean surface
+    is not on the equilibrium manifold; backward Euler's first step resolves
+    that (it is L-stable, the algebraic variable jumps), and the certificate
+    says whether it converged.
 
     Returns ``(theta_next, xi_next, resnorm)``.
     """
@@ -839,8 +865,7 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     gate_projected, gate_polish = gate or (None, None)
 
     def _step(theta, xi, y1, k, dt):
-        theta_guess = _project_dae(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
-        guess = jnp.concatenate([theta_guess, xi])
+        guess = jnp.concatenate([_project_dae(theta), xi])
 
         def residual(x):
             th, ext = x[:n_ads], x[n_ads:]
