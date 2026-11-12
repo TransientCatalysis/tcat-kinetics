@@ -98,7 +98,7 @@ def _operators(ref, bed, mech, grid, dt):
 
 
 def _replay(ref, bed, mech, n_nodes, dt, velocity="psu-variable", tend=None):
-    grid = ax.AxialGrid(n_nodes=n_nodes)
+    grid = ax.AxialGrid(n_nodes=n_nodes, outlet="psu")
     t_ref = ref["tR"]
     grid_t = np.arange(0.0, (tend if tend else t_ref[-1]) + dt, dt)
     columns = [np.interp(grid_t, t_ref, ref[name])
@@ -168,7 +168,7 @@ def test_an_unstable_courant_number_is_refused_not_integrated(ref, bed, psu_mech
     `fit_run` catches a non-finite cost per start and moves on, so an unstable
     discretisation would degrade a fit silently rather than stopping it.
     """
-    grid = ax.AxialGrid(n_nodes=101)
+    grid = ax.AxialGrid(n_nodes=101, outlet="psu")
     ops = _operators(ref, bed, psu_mechanism, grid, 1e-3)
     with pytest.raises(ValueError, match="Courant"):
         ax.compile_axial_integrator(psu_mechanism, bed, grid, ops)
@@ -180,7 +180,7 @@ def test_the_courant_error_says_to_coarsen_the_grid(ref, bed, psu_mechanism):
     The message has to say so, because the instinct on an unstable PDE is to add
     nodes, and that makes this worse.
     """
-    grid = ax.AxialGrid(n_nodes=101)
+    grid = ax.AxialGrid(n_nodes=101, outlet="psu")
     ops = _operators(ref, bed, psu_mechanism, grid, 1e-3)
     with pytest.raises(ValueError) as caught:
         ax.compile_axial_integrator(psu_mechanism, bed, grid, ops)
@@ -207,7 +207,7 @@ def test_the_tracer_channel_is_reproduced_with_no_fitted_parameters(ref, bed):
     grid_t = np.arange(0.0, stamps[-1] + dt, dt)
     feed = np.clip(inl.tracer_shift(stamps, measured, grid_t,
                                     residence_time_s=s("tao")), 0.0, None)
-    out = ax.simulate_tracer(bed, ax.AxialGrid(n_nodes=21), feed, dt,
+    out = ax.simulate_tracer(bed, ax.AxialGrid(n_nodes=21, outlet="psu"), feed, dt,
                              dispersion=dispersion, total_flow_m3_s=s("QT"))
     predicted = np.interp(ref["timeAr"] + s("steady"), grid_t, out)
     span = ref["CoutAr"].max() - ref["CoutAr"].min()
@@ -369,7 +369,7 @@ def test_the_trajectory_is_differentiable_and_matches_a_finite_difference(
     the trajectory; if the split or the cached propagator ever broke that, every one
     of them would degrade quietly rather than fail.
     """
-    grid = ax.AxialGrid(n_nodes=11)
+    grid = ax.AxialGrid(n_nodes=11, outlet="psu")
     dt = 4e-3
     t_ref = ref["tR"]
     grid_t = np.arange(0.0, 8.0 + dt, dt)

@@ -181,11 +181,14 @@ def test_an_sdirk2_step_that_misses_the_certificate_is_retaken_by_backward_euler
     y = _feed(101)
     k = 10.0 ** jnp.asarray(LOG10_K)
     theta0 = jnp.zeros(len(mech.adsorbates))
+    # `_compile_integrator`, not the cached `compile_integrator`: the patched module
+    # constants are read when the program is TRACED, so a cached program compiled
+    # before the patch would not see them.
     monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", -1.0)
     monkeypatch.setattr(it, "_budget", lambda solver: (20, 20))
-    retaken, _ = it.compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
-    be, _ = it.compile_integrator(mech, it.BACKWARD_EULER_SOLVER)[0](k, y, DT, theta0)
+    retaken, _ = it._compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
+    be, _ = it._compile_integrator(mech, it.BACKWARD_EULER_SOLVER)[0](k, y, DT, theta0)
     np.testing.assert_array_equal(np.asarray(retaken), np.asarray(be))
     monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", 1e-6)
-    second, _ = it.compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
+    second, _ = it._compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
     assert np.max(np.abs(np.asarray(second) - np.asarray(be))) > 1e-6      # and normally it is not

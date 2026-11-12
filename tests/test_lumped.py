@@ -101,11 +101,7 @@ def test_the_lumped_step_is_the_fixed_product_limit_of_the_equilibrated_parent()
 
 
 def test_the_paths_that_read_the_left_site_count_for_a_rate_refuse_a_lumped_step():
-    from tcat_kinetics import axial
-
     child = mech_mod.from_document(_lumped_child())
-    with pytest.raises(ValueError, match="rate_law"):
-        axial.gas_affine_terms(child)
     with pytest.raises(ValueError, match="rate_law"):
         it.verify_against_discopt(child, np.ones(child.n_constants), 460.0)
     with pytest.raises(ValueError, match="rate_law"):
@@ -193,10 +189,8 @@ def test_the_briggs_haldane_child_is_the_fast_intermediate_limit_of_the_mass_act
     assert gaps[0] > gaps[1] > gaps[2] and gaps[2] < 1e-4, gaps
 
 
-def test_the_bed_and_the_transcription_refuse_a_denominator_step_while_the_plain_path_takes_it():
-    from tcat_kinetics import axial
-
+def test_the_mass_action_body_accepts_a_denominator_step():
+    """A Briggs-Haldane denominator is bounded below by its constant term, so the
+    shared rate body (the gradientless path and the bed) takes it as ordinary."""
     child = mech_mod.from_document(_bh_child())
-    it.compile_rhs(child)                                     # the gradientless body accepts it
-    with pytest.raises(ValueError, match="rate_law"):
-        axial.gas_affine_terms(child)
+    it.compile_rhs(child)

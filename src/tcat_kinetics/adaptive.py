@@ -44,8 +44,6 @@ import numpy as np
 from .axial import Bed, AxialGrid, RATE_BASES, VELOCITY_MODES, transport_matrix
 from .integrate import compile_rhs
 
-SOLVER_FAMILY = "kvaerno5-diffrax"
-
 
 def _fail_soft() -> None:
     """Make equinox return NaN from a failed solve instead of raising.
@@ -74,10 +72,6 @@ def _fail_soft() -> None:
             "would raise and take the whole fit down instead of failing one start; "
             "this spoke could not change it. Set EQX_ON_ERROR=nan in the "
             "environment before importing diffrax or equinox.")
-
-
-def solver_name(rtol: float) -> str:
-    return f"{SOLVER_FAMILY}-rtol{rtol:g}"
 
 
 def mol_rhs(mech, bed: Bed, grid: AxialGrid, operators: dict, *,
@@ -159,54 +153,6 @@ def mol_rhs(mech, bed: Bed, grid: AxialGrid, operators: dict, *,
     return F, (n_unk, n_gas, n_node, n_ads)
 
 
-def accepted_step_times(mech, bed: Bed, grid: AxialGrid, operators: dict, k,
-                        inlet, theta0, c0, *, rtol: float = 1e-6,
-                        atol: float | None = None, velocity: str = "psu-variable",
-                        rate_basis: str = "per-catalyst-mass",
-                        inlet_knots=None, max_steps: int = 400_000):
-    """WHERE the controller chose to put its steps, as a diagnostic.
-
-    `compile_kvaerno5_integrator` saves on the CALLER's uniform grid, because
-    that is what a fitter needs. The step locations the controller actually
-    selected are more informative than the count of them: they are the solver's
-    own statement about where this problem is hard, read off the error estimate
-    rather than guessed.
-
-    The use that motivated it: the collocation transcription's accuracy is set by
-    its ELEMENT GRID, and a uniform grid is coarse exactly where an adaptive
-    solver refines. Feeding these times in as element boundaries separates the
-    question "is collocation a different method" from "was collocation given a
-    worse grid" -- which cannot be answered while the two differ in both.
-
-    Purely additive and diagnostic: it mints nothing, no fitter calls it, and it
-    does not change what any existing solver returns. Returns the accepted step
-    times as a 1-D numpy array, first to last.
-    """
-    import diffrax
-
-    _fail_soft()
-    atol = rtol * 1e-3 if atol is None else atol
-    F, _shape = mol_rhs(mech, bed, grid, operators, velocity=velocity,
-                        rate_basis=rate_basis)
-    dt = operators["dt"]
-    jumps = None if inlet_knots is None else jnp.asarray(np.asarray(inlet_knots, float))
-    n_step = np.asarray(inlet).shape[0]
-    times = jnp.arange(n_step) * dt
-    x0 = jnp.concatenate([jnp.asarray(c0).ravel(), jnp.asarray(theta0).ravel()])
-    sol = diffrax.diffeqsolve(
-        diffrax.ODETerm(F), diffrax.Kvaerno5(), t0=0.0, t1=float(times[-1]),
-        dt0=dt / 10.0, y0=x0, args=(jnp.asarray(k), times, jnp.asarray(inlet)),
-        # `steps=True` records every ACCEPTED step; rejected ones never appear,
-        # which is what makes this the grid the solver settled on rather than
-        # the grid it explored.
-        saveat=diffrax.SaveAt(steps=True),
-        stepsize_controller=diffrax.PIDController(rtol=rtol, atol=atol,
-                                                  jump_ts=jumps),
-        max_steps=max_steps, adjoint=diffrax.ForwardMode(), throw=False)
-    ts = np.asarray(sol.ts, dtype=float).ravel()
-    return ts[np.isfinite(ts)]
-
-
 def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict, *,
                                 rtol: float = 1e-6, atol: float | None = None,
                                 velocity: str = "psu-variable",
@@ -217,9 +163,14 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
 
     `integrate(k, inlet, theta0, c0)` takes the inlet ON THE CALLER'S GRID
     (`operators["dt"]` spacing, as the Strang solver does) and returns the gas
-    and coverage fields on that grid plus a certificate slot holding the number
-    of REJECTED steps (an error-controlled solver's analogue of an unconverged
-    implicit solve is a step it had to redo; zero is clean). `inlet_knots`, when
+    and coverage fields on that grid plus the CERTIFICATE: 0.0 for a solve that
+    finished with finite output, +inf otherwise. That is the meaning
+    `newton_residual_max` has on every other path once it is gated (a value at or
+    below `integrate.NEWTON_ADMISSIBLE` is a solution), so every reader gates this
+    solver with the same rule. The number of REJECTED steps is cost, not failure,
+    and is reported in its own field: `outlet.rejected_steps(k, inlet, theta0, c0)`.
+    It used to sit in the certificate slot, where a reader gating on 1e-6 read a
+    clean solve with a few rejected steps as a non-solution. `inlet_knots`, when
     given, are the times where the inlet table is only C0 -- the reference model's `tR` -- and
     become forced step boundaries; without them the controller finds the kinks
     itself at the cost of rejected steps.
@@ -236,8 +187,9 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
     The `inlet` argument then only sets the output grid. When given, the
     integration is of the sparse table, which is the inlet as the reference model used it.
     """
-    import diffrax
+    from .integrate import import_diffrax
 
+    diffrax = import_diffrax("kvaerno5-diffrax")
     _fail_soft()
 
     atol = rtol * 1e-3 if atol is None else atol
@@ -253,7 +205,7 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
                                               jnp.asarray(np.asarray(inlet_table[1], float)))
 
     @jax.jit
-    def integrate(k, inlet, theta0, c0):
+    def _solve(k, inlet, theta0, c0):
         n_step = inlet.shape[0]
         times = jnp.arange(n_step) * dt
         x0 = jnp.concatenate([c0.ravel(), theta0.ravel()])
@@ -265,10 +217,10 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
             adjoint=diffrax.ForwardMode(), throw=False)
         gas = sol.ys[:, : n_unk * n_gas].reshape(n_step, n_unk, n_gas)
         theta = sol.ys[:, n_unk * n_gas:].reshape(n_step, n_node, n_ads)
-        # The certificate slot: rejected steps when the solve succeeded, +inf when
-        # it did not -- `throw=False` keeps the failure differentiable-through and
-        # silent, so it is surfaced here the way an unconverged Newton solve is
-        # surfaced by the Strang scheme.
+        # The certificate: 0 when the solve finished, +inf when it did not --
+        # `throw=False` keeps the failure differentiable-through and silent, so it
+        # is surfaced here the way an unconverged Newton solve is surfaced by the
+        # Strang scheme.
         #
         # NON-FINITE OUTPUT COUNTS AS FAILURE. Under EQX_ON_ERROR=nan a failed
         # stage solve returns NaN while `sol.result` can still read successful and
@@ -277,7 +229,24 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
         # thing this slot exists to prevent.
         rejected = sol.stats["num_rejected_steps"].astype(jnp.float64)
         ok = (sol.result == diffrax.RESULTS.successful) & jnp.isfinite(sol.ys).all()
-        return gas, theta, jnp.where(ok, rejected, jnp.inf)
+        certificate = jax.lax.stop_gradient(jnp.where(ok, 0.0, jnp.inf))
+        return gas, theta, certificate, jax.lax.stop_gradient(rejected)
+
+    @jax.jit
+    def integrate(k, inlet, theta0, c0):
+        gas, theta, certificate, _rejected = _solve(k, inlet, theta0, c0)
+        return gas, theta, certificate
+
+    @jax.jit
+    def outlet_with_certificate(k, inlet, theta0, c0):
+        """Outlet CONCENTRATIONS (n_step, n_gas) and the certificate, from one solve:
+        the shape `axial.compile_axial_integrator` gives `outlet.with_certificate`."""
+        gas, _theta, certificate, _rejected = _solve(k, inlet, theta0, c0)
+        return gas[:, -1, :], certificate
+
+    @jax.jit
+    def rejected_steps(k, inlet, theta0, c0):
+        return _solve(k, inlet, theta0, c0)[3]
 
     @jax.jit
     def outlet_all(k, inlet, theta0, c0):
@@ -292,5 +261,7 @@ def compile_kvaerno5_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict
         return outlet_all(k, inlet, theta0, c0)[:, index[species]]
 
     outlet.all = outlet_all
+    outlet.with_certificate = outlet_with_certificate
+    outlet.rejected_steps = rejected_steps
     outlet.rtol, outlet.atol = rtol, atol
     return integrate, outlet

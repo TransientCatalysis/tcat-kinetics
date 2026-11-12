@@ -325,14 +325,6 @@ def test_the_joint_thermo_model_gives_a_briggs_haldane_constant_an_enthalpy_entr
     np.testing.assert_allclose(k[mech.constant_names.index("Q4a")], expected, atol=1e-12)
 
 
-def test_the_gas_affine_decomposition_refuses_an_equilibrated_step():
-    from tcat_kinetics import axial
-
-    child = mech_mod.from_document(_equilibrated(_parent_document(), 0))
-    with pytest.raises(ValueError, match="gas_affine_terms"):
-        axial.gas_affine_terms(child)
-
-
 # ------------------------------------------------------------ the DAE path
 
 def test_to_discopt_spec_renders_an_equilibrated_step_with_its_Keq_and_validates():

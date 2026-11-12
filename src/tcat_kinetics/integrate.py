@@ -40,6 +40,24 @@ import numpy as np
 jax.config.update("jax_enable_x64", True)
 
 
+def require_slot_count(k, n_slots: int, where: str) -> None:
+    """Refuse a constant vector whose length is not the mechanism's slot count.
+
+    JAX CLAMPS an out-of-range index where NumPy raises, so a vector one slot
+    short reads the last constant in the missing slot's place and every rate is
+    computed against a different model with no error (a parameter vector missing
+    its closure slots, or carrying a scale slot it should not). Shapes are static
+    under tracing, so this raises while the program is built and costs nothing per
+    evaluation. Called at the top of every rate body.
+    """
+    shape = jnp.shape(k)
+    if len(shape) != 1 or shape[0] != n_slots:
+        raise ValueError(
+            f"{where}: the constant vector has shape {tuple(shape)}, and this mechanism "
+            f"takes exactly {n_slots} slots (free constants plus derived ones); extend a "
+            "free-length vector with thermo.closure_map(...).extend first")
+
+
 def _denominator_at(step, theta, theta_v, y, k, gas_index):
     """`constant_term + sum k[slot] * factors` of a rational step, or 1."""
     block = step["denominator"]
@@ -104,6 +122,7 @@ def _compile_kinetic_part(mech, kinetic):
     # here covers compile_rhs, the DAE path, and everything built on them.
     require_no_quasi_steady(mech, "the mass-action rate body")
     n_ads = len(mech.adsorbates)
+    n_slots = mech.n_slots
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
     # The no-projection Newton in `_make_step` leans on the residual being
@@ -144,6 +163,7 @@ def _compile_kinetic_part(mech, kinetic):
         holds exactly by construction instead of being something the integrator
         has to conserve.
         """
+        require_slot_count(k, n_slots, "the mass-action rate body")
         theta_v = 1.0 - jnp.sum(theta)
         out = []
         for step in kinetic:
@@ -223,6 +243,7 @@ def compile_rational_rhs(mech):
                 raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
 
     def rates_at(theta, theta_v, y, k):
+        require_slot_count(k, mech.n_slots, "the rational rate body")
         out = []
         for step in mech.steps:
             fwd = k[step["forward_index"]]
@@ -392,6 +413,7 @@ def compile_dae_rhs(mech):
             "independent. Equilibrate a spanning subset.")
 
     def constraint(theta, y, k):
+        require_slot_count(k, mech.n_slots, "the equilibrium constraint rows")
         theta_v = 1.0 - jnp.sum(theta)
         out = []
         for step in equilibrated:
@@ -905,7 +927,40 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     return _step
 
 
+#: Compiled integrators, keyed by the mechanism's DOCUMENT (canonical JSON) and the
+#: solver name. Every fitter, reduction rung and design candidate used to compile its
+#: own copy of the same program for the same mechanism -- a fresh trace and XLA
+#: compile each time. The compiled functions are pure in their arguments, and the
+#: document is everything the structure is built from, so a hit returns exactly the
+#: program a miss would build. Bounded: least recently used entries are dropped.
+_INTEGRATOR_CACHE: "dict[tuple[str, str], tuple]" = {}
+_INTEGRATOR_CACHE_SIZE = 32
+
+
+def _integrator_key(mech, solver) -> tuple[str, str]:
+    import json
+
+    return json.dumps(mech.document, sort_keys=True, default=str), str(solver)
+
+
 def compile_integrator(mech, solver=DEFAULT_SOLVER):
+    """``(integrate, production)`` for one mechanism and solver, compiled once.
+
+    See `_compile_integrator` for what they compute; this caches it per
+    (mechanism document, solver) so callers that build the same integrator many
+    times share one compiled program.
+    """
+    key = _integrator_key(mech, solver)
+    hit = _INTEGRATOR_CACHE.pop(key, None)
+    if hit is None:
+        hit = _compile_integrator(mech, solver)
+    _INTEGRATOR_CACHE[key] = hit                    # most recently used last
+    while len(_INTEGRATOR_CACHE) > _INTEGRATOR_CACHE_SIZE:
+        _INTEGRATOR_CACHE.pop(next(iter(_INTEGRATOR_CACHE)))
+    return hit
+
+
+def _compile_integrator(mech, solver=DEFAULT_SOLVER):
     """Compile ``(integrate, production)`` for one mechanism.
 
     `integrate(k, y, dt, theta0)` returns ``(trajectory, newton_residual_max)``;
@@ -1199,6 +1254,7 @@ def compile_quasi_steady_rhs(mech):
         return value
 
     def rates(theta_s, w, y, k, theta_v=None):
+        require_slot_count(k, mech.n_slots, "the quasi-steady rate body")
         out = []
         for step in mech.steps:
             net = term(step, "forward", theta_s, w, y, k, theta_v)
@@ -1427,6 +1483,21 @@ def _compile_quasi_steady_integrator(mech, solver):
 
 
 
+def import_diffrax(solver: str):
+    """diffrax, or a refusal naming the solver that needs it and the install line.
+
+    diffrax is an optional dependency (the `adaptive` extra): the error-controlled
+    solvers are registered and hashed by name, and a bare `import diffrax` used to
+    surface as a ModuleNotFoundError traceback from inside a fit."""
+    try:
+        import diffrax
+    except ImportError as exc:
+        raise ValueError(
+            f"solver {solver!r} needs diffrax, which is not installed: "
+            "pip install 'tcat-kinetics[adaptive]'") from exc
+    return diffrax
+
+
 def _compile_kvaerno3_integrator(mech):
     """`compile_integrator` on diffrax Kvaerno3 under a PID controller.
 
@@ -1439,7 +1510,7 @@ def _compile_kvaerno3_integrator(mech):
     hence the finiteness test. Forward-mode derivatives
     (`diffrax.ForwardMode`), which is what every fitter here takes.
     """
-    import diffrax
+    diffrax = import_diffrax(KVAERNO3_SOLVER)
 
     from .adaptive import _fail_soft
 
