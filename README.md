@@ -19,6 +19,49 @@ study that is private because it analyses unpublished data. The axially disperse
 model and its transport and inlet closures are a port of Penn State's MATLAB reactor
 model, and the mechanism treatment follows J. Kitchin's reference fit.
 
+## What the parser refuses
+
+A mechanism is a `model-spec` document. The schema admits more than the rate bodies compute,
+so `mechanism.from_document` refuses by name, naming the step: a `constraint.kind` other than
+`thermodynamic_closure` or `equilibrated` (a `fixed` reverse constant is not implemented), two
+gas species on one side of a step, and a gas stoichiometric coefficient other than 1. Each used
+to integrate a different model under the specification's id with no error. Every rate body
+also refuses a constant vector whose length is not the mechanism's slot count, at trace time:
+JAX clamps an out-of-range index instead of raising.
+
+## Integrators
+
+| integrator | where | certificate |
+|---|---|---|
+| `integrate.compile_integrator` | the gradientless reactor: SDIRK2 (default), backward Euler by name, and the experimental Kvaerno3 | worst Newton residual, admissible at or below `NEWTON_ADMISSIBLE` (1e-6) |
+| `axial.compile_axial_integrator` | the axially dispersed bed (`backward-euler-damped`): Strang split, first order in `dt` | worst Newton residual |
+| `adaptive.compile_kvaerno5_integrator` | the same bed under Kvaerno5 with error control (`kvaerno5-diffrax`, the `adaptive` extra): the bed solver for numbers to quote | 0 or +inf; rejected steps apart (`outlet.rejected_steps`) |
+
+`compile_integrator` is cached per (mechanism document, solver). A bed specification that
+names no outlet closure gets the conservative `convective` one (`axial.DEFAULT_OUTLET`); the
+reference's `psu` closure has to be asked for. The bed is tested on an INVENTED problem that
+ships with the repository (`tests/make_axial_golden.py`): its default solver bit for bit, and
+its first-order convergence toward Kvaerno5. diffrax is optional, and an error-controlled
+solver without it is a named refusal with the install line.
+
+## The site-count scale
+
+`tcat_kinetics.scale` (numpy only, so a data spoke can import it without jax):
+`physical_log10_scale` (sites per total molar flow), `record_log10_scale` (read from a dataset
+record, naming any field it lacks) and `scale_box` (the fitted scale's box, centred on the
+physical value when there is one).
+
+## Tests
+
+```bash
+python -m pytest -q        # refuses to start without the data standard's examples
+```
+
+The tests read `tcat-data-standard/examples/` from a sibling checkout, or from
+`TCAT_STANDARD_EXAMPLES`; without them the session refuses rather than skips. Regenerate
+`tests/fixtures/golden_gradientless.npz` and `golden_axial_synthetic.npz` (their scripts are
+beside them) in any commit touching `src/`, and say whether the arrays moved.
+
 ## Quasi-equilibrated steps
 
 A step whose `constraint.kind` is `equilibrated` has no rate constants: k_i and k_-i have gone

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-kinetics"
-version = "0.1.0"
+version = "0.2.0"
 description = "The kinetics library behind the tcat tools: mechanisms, integrators (gradientless, axially dispersed bed, error-controlled), transport, inlet reconstruction, thermochemistry. Mints nothing."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,15 +12,20 @@ license = { text = "MIT" }
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
+# The integrators need jax and scipy; `tcat_kinetics.scale` alone needs only numpy.
 dependencies = [
-    "tcat-tool-standard>=0.5",
-    "numpy",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.30",
 ]
 
 [project.optional-dependencies]
-fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8"]
+# discopt-mkm (the cross-check and the structural validator) is imported lazily.
+fit = ["discopt>=0.8"]
+# kvaerno5-diffrax (the bed) and kvaerno3-diffrax-rtol1e-3; diffrax is Apache-2.0.
 adaptive = ["diffrax>=0.7"]
-dev = ["pytest>=7"]
+# The tests read the golden fixtures' digest through the standards.
+dev = ["pytest>=7", "tcat-tool-standard>=0.7", "tcat-data-standard>=0.12"]
 
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-kinetics"

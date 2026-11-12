@@ -656,7 +656,7 @@ def spec_reactor(mech) -> dict | None:
     id. A spec carrying this block asks for the bed; a spec without it keeps today's
     differential meaning, unchanged and bit-identical.
 
-    Mirrors `campaign.spec_thermodynamics`, including its refusals: naming a
+    Mirrors `thermo_model.spec_thermodynamics`, including its refusals: naming a
     correlation set this implementation does not compute from is an error, not a
     warning, for the same reason.
     """
