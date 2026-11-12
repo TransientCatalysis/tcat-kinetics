@@ -632,9 +632,17 @@ def _censoring_for(document, table, observed_species, target_t):
     # describes must sit on the SAME times, and rebuilding them here from this
     # channel's own first stamp is exactly the per-channel-clock error that
     # `run_from` avoids.
-    upper = np.clip(np.searchsorted(source_t, target_t), 0, len(flags) - 1)
-    lower = np.clip(upper - 1, 0, len(flags) - 1)
-    return flags[lower] & flags[upper], float(censoring.get("lower_bound", 0.0))
+    #
+    # A target time that IS a source stamp takes that sample's own flag. The
+    # bracketing rule alone read an exact stamp as bracketed by the sample before
+    # it (searchsorted's left side), so the first sample of every censored stretch
+    # -- and every isolated censored sample -- was dropped from the mask.
+    target_t = np.asarray(target_t, dtype=float)
+    index = np.clip(np.searchsorted(source_t, target_t), 0, len(flags) - 1)
+    exact = source_t[index] == target_t
+    lower = np.clip(index - 1, 0, len(flags) - 1)
+    bracketed = flags[lower] & flags[index]
+    return np.where(exact, flags[index], bracketed), float(censoring.get("lower_bound", 0.0))
 
 
 # --------------------------------------------------------------------------- #
@@ -763,7 +771,10 @@ def axial_censoring(document: dict, table: dict, species: str):
         return None, None
     flag_column = declaration.get("flag_column")
     if not flag_column or flag_column not in table:
-        return None, None
+        raise ValueError(
+            f"dataset {document.get('dataset_id')} declares {species} ({y_col}) as "
+            f"censored but its flag column {flag_column!r} is not in the data; the "
+            "declaration cannot be acted on without the mask")
     stamps = np.asarray(table[t_col], dtype=float)
     values = np.asarray(table[y_col], dtype=float)
     flags = np.asarray(table[flag_column], dtype=float)
