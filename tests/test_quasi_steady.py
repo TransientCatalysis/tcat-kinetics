@@ -25,10 +25,9 @@ jnp = pytest.importorskip("jax.numpy")
 from tcat_kinetics import integrate as it
 from tcat_kinetics import mechanism as mech_mod
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 IRREV = SPECS / "model-spec-co-ox-irreversible.json"
 
-pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
 #: Invented round constants (log10) for a merged eight-constant mechanism, chosen so
 #: the vacancy is small and O* is nearly absent: the regime that asks for both limits.

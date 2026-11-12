@@ -32,7 +32,7 @@ from tcat_kinetics import transport as tr
 #: tests are skipped BY NAME below, never passed.
 FIXTURE = Path(os.environ.get("TCAT_AXIAL_REFERENCE")
                or Path(__file__).parent / "fixtures" / "axial_reference.npz")
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 
 pytestmark = pytest.mark.skipif(
     not FIXTURE.exists(),

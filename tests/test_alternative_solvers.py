@@ -25,9 +25,8 @@ from tcat_kinetics import data as _data                  # noqa: E402
 from tcat_kinetics import integrate as it                # noqa: E402
 from tcat_kinetics import mechanism as mech_mod          # noqa: E402
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 IRREV = SPECS / "model-spec-co-ox-irreversible.json"
-pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
 LOG10_K = np.array([5.0, 0.98, 4.0, 1.07, 3.0, 8.0, 3.4, 9.0])
 DT = 0.05

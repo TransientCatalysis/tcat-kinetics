@@ -28,9 +28,8 @@ sys.path.insert(0, str(HERE))
 from tcat_kinetics import integrate as it          # noqa: E402
 from tcat_kinetics import mechanism as mech_mod    # noqa: E402
 
-SPECS = HERE.parents[1] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 IRREV = SPECS / "model-spec-co-ox-irreversible.json"
-pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
 
 def _plain():

@@ -28,12 +28,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 GOLDEN = HERE / "fixtures" / "golden_gradientless.npz"
-SPECS = HERE.parents[1] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 
-pytestmark = pytest.mark.skipif(
-    not (GOLDEN.exists() and (SPECS / "model-spec-co-ox-irreversible.json").exists()),
-    reason="golden not built or spec examples not generated; run tests/make_gradientless_golden.py",
-)
 
 
 @pytest.fixture(scope="module")

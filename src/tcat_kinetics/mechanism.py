@@ -21,17 +21,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-#: Where a step's reverse constant comes from when it is not fitted.
-#:
-#: `equilibrated` is different in kind from the other two: it removes BOTH
-#: rate constants and replaces them with one equilibrium constant, and the
-#: step's rate is then whatever keeps the equilibrium relation satisfied -- an
-#: algebraic constraint, not a rate law. Until 2026-09-28 the parser gave such a
-#: step a forward slot and no reverse slot, so the integrator ran it forward-only
-#: and called that quasi-equilibrium. Nothing in the tree used the kind, so no
-#: minted artifact carries that reading; the DAE path in `integrate.py` is what
-#: it means now.
-CONSTRAINED_KINDS = ("thermodynamic_closure", "fixed", "equilibrated")
+#: Constraint kinds this parser implements. The data standard also admits
+#: `fixed` (a reverse constant held at a stated value); nothing here reads such a
+#: value, and the parser used to give the step no reverse slot -- so the step ran
+#: forward-only under the specification's id. It is REFUSED by name until it is
+#: implemented (`from_document`).
+IMPLEMENTED_CONSTRAINTS = ("thermodynamic_closure", "equilibrated")
 
 
 @dataclass(frozen=True)
@@ -121,13 +116,19 @@ class Mechanism:
 
 
 def _parse_side(text, adsorbates, gas):
-    """Parse one side of an equation into (gas name, adsorbate index counts).
+    """Parse one side of an equation into (gas name, adsorbate index counts, free sites).
 
     Deliberately small: the specification is validated upstream, and a permissive
     parser here would accept a mechanism the standard already rejected.
+
+    Every rate body reads ONE gas species per side, to the first power
+    (`step["gas_reactant"]` / `step["gas_product"]`). The schema admits more, so
+    a side with two gas species, or a gas coefficient other than 1, is REFUSED by
+    name here: reading it the old way kept only the last gas species and dropped
+    the coefficient, which integrated a different model with no error.
     """
     counts: dict[int, int] = {}
-    gas_name = None
+    gas_names: list[tuple[str, int]] = []
     free_sites = 0
     for token in text.split("+"):
         token = token.strip()
@@ -143,12 +144,25 @@ def _parse_side(text, adsorbates, gas):
             idx = adsorbates.index(token)
             counts[idx] = counts.get(idx, 0) + stoich
         elif token in gas:
-            gas_name = token
+            gas_names.append((token, stoich))
         else:
             raise ValueError(
                 f"{token!r} in {text!r} is neither a declared adsorbate "
                 f"{list(adsorbates)} nor a declared gas species {list(gas)}"
             )
+    if len(gas_names) > 1:
+        raise ValueError(
+            f"{text.strip()!r} has {len(gas_names)} gas species on one side "
+            f"({[g for g, _ in gas_names]}); the rate bodies read one gas species per "
+            "side, and this is refused rather than integrated with only the last one")
+    gas_name = None
+    if gas_names:
+        gas_name, stoich = gas_names[0]
+        if stoich != 1:
+            raise ValueError(
+                f"{text.strip()!r} gives gas species {gas_name!r} the coefficient {stoich}; "
+                "the rate bodies raise a gas activity to the first power only, and this is "
+                "refused rather than integrated as if the coefficient were 1")
     return gas_name, counts, free_sites
 
 
@@ -175,10 +189,19 @@ def from_document(document: dict) -> Mechanism:
         if "->" not in equation:
             raise ValueError(f"step {i}: {equation!r} has no '->'")
         left, right = equation.split("->", 1)
-        g_left, c_left, sites_left = _parse_side(left, adsorbates, gas)
-        g_right, c_right, sites_right = _parse_side(right, adsorbates, gas)
+        try:
+            g_left, c_left, sites_left = _parse_side(left, adsorbates, gas)
+            g_right, c_right, sites_right = _parse_side(right, adsorbates, gas)
+        except ValueError as exc:
+            raise ValueError(f"step {i} ({raw.get('name', equation)!r}): {exc}") from None
 
         constraint = raw.get("constraint")
+        if constraint and constraint.get("kind") not in IMPLEMENTED_CONSTRAINTS:
+            raise ValueError(
+                f"step {i} ({raw.get('name', equation)!r}): constraint.kind "
+                f"{constraint.get('kind')!r} is not implemented (this library implements "
+                f"{list(IMPLEMENTED_CONSTRAINTS)}); refused rather than run the step "
+                "forward-only under the specification's id")
         equilibrium_index = None
         closure_equilibrated = bool(constraint and constraint["kind"] == "thermodynamic_closure"
                                     and constraint.get("equilibrated"))

@@ -27,7 +27,6 @@ from tcat_kinetics import integrate as it                          # noqa: E402
 from test_production_certificate import (                          # noqa: E402
     IRREV, _equilibrated, _lumped, _plain, _quasi_steady)
 
-pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
 PATHS = [("plain", _plain), ("equilibrated", _equilibrated), ("lumped", _lumped),
          ("quasi-steady", _quasi_steady)]

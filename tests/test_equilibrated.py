@@ -49,10 +49,9 @@ jnp = pytest.importorskip("jax.numpy")
 from tcat_kinetics import integrate as it
 from tcat_kinetics import mechanism as mech_mod
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
 
-pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
 
 #: The step tests' saturated regime, extended to the two reverse constants the
 #: irreversible example lacks (k_4, k_5 modest, so S4/S5 stay mostly forward).
@@ -187,7 +186,7 @@ def test_verify_against_discopt_refuses_an_equilibrated_mechanism_with_discopts_
 def _closure_document():
     closure = SPECS / "model-spec-co-ox-reversible.json"
     if not closure.exists():
-        pytest.skip("closure example not generated")
+        pytest.fail(f"closure example not found at {closure}")
     return json.loads(closure.read_text("utf-8"))
 
 
@@ -271,7 +270,7 @@ def test_a_derived_denominator_constant_is_the_affine_ratio_or_product_of_the_sl
 def _thermo_document():
     thermo_spec = SPECS / "model-spec-co-ox-thermo.json"
     if not thermo_spec.exists():
-        pytest.skip("thermo example not generated")
+        pytest.fail(f"thermo example not found at {thermo_spec}")
     return json.loads(thermo_spec.read_text("utf-8"))
 
 

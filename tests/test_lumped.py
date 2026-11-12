@@ -24,10 +24,9 @@ jnp = pytest.importorskip("jax.numpy")
 from tcat_kinetics import integrate as it
 from tcat_kinetics import mechanism as mech_mod
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
 
-pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
 
 LOG10_K = {"k1": 3.4, "k_1": 0.6, "k2": -0.3, "k_2": -3.0, "k3": 0.2, "k_3": 5.0,
            "k4": 4.0, "k_4": 4.5, "k5": 3.0, "k_5": -6.0}
