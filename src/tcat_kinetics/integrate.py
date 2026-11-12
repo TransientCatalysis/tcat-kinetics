@@ -684,9 +684,6 @@ NEWTON_ADMISSIBLE = 1e-6
 
 N_PROJECTED, N_POLISH = NEWTON_BUDGETS[BACKWARD_EULER_SOLVER]
 
-#: Kept for metadata: the total implicit-solve budget per step.
-N_NEWTON = N_PROJECTED + N_POLISH
-
 #: Smooth trust limiter for the polish phase, in coverage units. The simplex
 #: has diameter ~1, so no honest terminal update exceeds this; the limiter is
 #: smooth in x and tends to 1 as the step shrinks, so quadratic convergence

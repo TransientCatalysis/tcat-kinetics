@@ -45,14 +45,13 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
 from . import integrate as _int
-from . import thermo, waveform
-from .data import LOG10_SCALE_BOUNDS
+from . import thermo
+from .scale import LOG10_SCALE_BOUNDS
 
 
 LN10 = float(np.log(10.0))
@@ -449,6 +448,14 @@ def build_from_spec(mech, runs, *, solver=None) -> JointThermoModel:
         bounds = declared.get(name)
         if bounds:
             lower[j], upper[j] = float(bounds[0]), float(bounds[1])
+    # The scale's box follows the per-temperature rule (`data.scale_box`): centred
+    # on the records' physical value where every record states one, unless the
+    # specification declares its own.
+    from .data import campaign_physical_scale, scale_box
+
+    if "log10_scale" in model.names and not declared.get("log10_scale"):
+        j = list(model.names).index("log10_scale")
+        lower[j], upper[j] = scale_box(campaign_physical_scale(runs))
     return dataclasses.replace(model, lower=lower, upper=upper, solver=solver)
 
 

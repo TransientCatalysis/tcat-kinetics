@@ -134,21 +134,6 @@ def axial_dispersion(molecular: np.ndarray, superficial_velocity: float,
     return (0.45 + 0.55 * void_fraction) * np.asarray(molecular) + mechanical
 
 
-def harmonic_mean_particle_diameter(diameters, volumes) -> float:
-    """Volume-weighted harmonic mean particle diameter, m.
-
-    The bed is a physical mixture -- 2.2 mg of catalyst dispersed in 44 mg of
-    aluminium wool -- and the dispersion correlation takes one d_p. Harmonic weighting
-    by volume is the specific-surface-preserving average, which is the right one for
-    a term that scales with interfacial transport.
-    """
-    d = np.asarray(diameters, dtype=float)
-    v = np.asarray(volumes, dtype=float)
-    if d.shape != v.shape:
-        raise ValueError(f"diameters {d.shape} and volumes {v.shape} differ in shape")
-    return float(v.sum() / (v / d).sum())
-
-
 def bed_void_fraction(catalyst_mass_kg: float, catalyst_density: float,
                       diluent_mass_kg: float, diluent_density: float,
                       bed_volume_m3: float) -> float:
@@ -169,26 +154,3 @@ def bed_void_fraction(catalyst_mass_kg: float, catalyst_density: float,
             f"{solid:.4f} of the stated bed volume {bed_volume_m3:.4g} m^3"
         )
     return void
-
-
-def dilution_velocity(superficial_velocity_feed: float, total_concentration: float,
-                      feed_fractions: dict, local_concentrations: dict,
-                      injector_fraction: float, injector_species: str) -> np.ndarray:
-    """Superficial velocity corrected for the injector pulse, m/s.
-
-    The pulsed stream is 50% CO / 5% Ar in He entering a 20% O2/He carrier, so
-    switching the valve changes the *total* molar flow, not just the CO fraction.
-    The correction is the ratio of inert (helium) mole fraction at the feed to inert
-    mole fraction locally -- helium is conserved, so it fixes the velocity.
-
-    `injector_species` and `injector_fraction` divide out the co-fed tracer: the
-    injector delivers CO and Ar together at a fixed ratio, so ``C_CO / f_CO`` is the
-    whole injected stream, not just its CO part.
-    """
-    inert_feed = 1.0
-    for name, value in feed_fractions.items():
-        inert_feed -= value / injector_fraction if name == injector_species else value
-    inert_local = total_concentration
-    for name, value in local_concentrations.items():
-        inert_local -= value / injector_fraction if name == injector_species else value
-    return superficial_velocity_feed * total_concentration * inert_feed / inert_local

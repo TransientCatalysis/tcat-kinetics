@@ -44,3 +44,14 @@ def test_the_bed_refuses_a_censoring_declaration_whose_flag_column_is_missing():
     table, _ = _table()
     with pytest.raises(ValueError, match="flag column 'missing'"):
         data.axial_censoring(_document("missing"), table, "CO2")
+
+
+def test_the_physical_scale_is_computed_without_importing_jax():
+    """A data spoke simulating records imports `tcat_kinetics.scale` alone."""
+    import subprocess
+    import sys
+
+    code = ("import sys, tcat_kinetics.scale as s; "
+            "s.physical_log10_scale(0.005, 4.0, 100.0); print('jax' in sys.modules)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "False"

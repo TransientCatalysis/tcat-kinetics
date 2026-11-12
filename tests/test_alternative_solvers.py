@@ -157,8 +157,6 @@ def test_the_time_window_scores_only_its_interval_and_simulates_a_buffer_before_
                   | ((t > 55) & (t < 57)), 0.03, 0.0)
     y = np.column_stack([co, np.full(n, 0.19), np.full(n, 0.0)])
     run = _data.Run(label="w", temperature_K=460.0, dt=DT, y=y, observed=np.zeros(n), grid_t=t, observed_t=t)
-    edges = _data.pulse_edges(run, mech.gas)
-    assert np.allclose(edges, [20.05, 30.05, 41.05, 55.05], atol=0.051)
     w = _data.window(run, 19.5, 41.0)
     assert w.observed_t[0] >= 19.5 - 1e-9                          # the dead time is not scored
     assert abs(w.grid_t[0] - (19.5 - _data.PULSE_BUFFER_S)) < DT     # a buffer is simulated

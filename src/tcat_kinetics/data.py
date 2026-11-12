@@ -7,9 +7,8 @@ place.
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from . import integrate as _int
 from . import thermo as _thermo
 
@@ -62,23 +61,16 @@ def constant_bounds(mech):
         rows.append([float(bounds[0]), float(bounds[1])])
     return np.array(rows)
 
-#: log10 bounds on the site-count scale factor, sites per total molar flow.
-#:
-#: The observable is ``S * k5 * theta_CO2``, so S and k5 are degenerate: only
-#: their product is determined by the data. Left free over many decades the
-#: optimiser walks that degeneracy into a region where the ODE stops being
-#: integrable, and every subsequent run fails at its initial point. S is not
-#: really unknown, though -- it is catalyst mass times site density over molar
-#: flow, and only the site density is uncertain. So it is bounded by physics.
-#:
-#: The computed value for a given bed comes from `physical_log10_scale`.
-#: These bounds allow a hundredfold error in the site density either way, which
-#: is far more than any plausible chemisorption uncertainty, and still keeps the
-#: fit out of the degenerate region.
-LOG10_SCALE_BOUNDS = (-6.0, -1.5)
-
 #: The name the site-count scale factor answers to in a `pins` mapping.
 SCALE_PIN_NAME = "log10_scale"
+
+# The site-count scale's physics lives in `scale` (numpy only), so a data spoke that
+# simulates records can compute it without importing jax or the integrators.
+from .scale import (  # noqa: E402,F401 -- part of this module's public surface
+    LOG10_SCALE_BOUNDS, PHYSICAL_SCALE_FIELDS, SCCM_MOLAR_VOLUME_CM3, campaign_physical_scale,
+    physical_log10_scale, record_log10_scale, scale_box,
+)
+
 
 #: How to score a residual at a point whose observation is a BOUND rather than a
 #: measurement. Not a style choice: on this corpus 18.4% of the fitted channel is
@@ -121,6 +113,10 @@ class Run:
     #: whose observed trace was generated on the grid, and is why the tests that
     #: build a `Run` positionally still mean what they meant.
     observed_t: np.ndarray = None
+    #: log10 sites per total molar flow from the record (`record_log10_scale`), or
+    #: None with the record fields that were missing in `scale_missing`.
+    physical_log10_scale: float = None
+    scale_missing: tuple = ()
 
     def __post_init__(self):
         n_grid = np.asarray(self.y).shape[0]
@@ -182,19 +178,6 @@ class Run:
         if self.censored is None:
             return 0.0
         return float(self.censored.mean())
-
-def resample(t, values, dt):
-    """Put an irregularly sampled channel on a uniform grid.
-
-    Necessary because the integrator takes a fixed step, and honest because the
-    source really is irregular: the MS cycle wanders around its nominal
-    period. Linear interpolation, which is what the reference
-    notebook uses.
-    """
-    t = np.asarray(t, dtype=float)
-    values = np.asarray(values, dtype=float)
-    grid = np.arange(t[0], t[-1], dt)
-    return grid, np.interp(grid, t, values)
 
 def _make_residual(mech, run, censoring="ignore", solver=None):
     """Residual function for one mechanism and one run, differentiable in JAX.
@@ -434,15 +417,6 @@ def applied_correction_refs(document: dict) -> set[str]:
 PULSE_BUFFER_S = 5.0
 
 
-def pulse_edges(run, gas, species="CO"):
-    """Times of the rising edges of one gas channel of a run's forcing
-    (threshold at the midpoint of its range)."""
-    col = np.asarray(run.y)[:, list(gas).index(species)]
-    high = col > 0.5 * (col.min() + col.max())
-    rise = np.flatnonzero(np.diff(high.astype(int)) > 0) + 1
-    return np.asarray(run.grid_t)[rise]
-
-
 def window(run, start_time=None, end_time=None, *, buffer_s=PULSE_BUFFER_S):
     """The run cut to the scored interval [start_time, end_time], in the record's clock (s).
 
@@ -451,9 +425,9 @@ def window(run, start_time=None, end_time=None, *, buffer_s=PULSE_BUFFER_S):
     clean surface, so the initial condition has washed out by the first scored
     stamp. Either bound may be None: the record's own start or end. The steady
     dead time before the first forcing pulse carries no information about the
-    constants (the CO2 signal is flat there) and scoring it only inflates the
-    sample count, which is why the notebooks start just before the first rising
-    edge (`pulse_edges` finds it). Measured 2026-09-29 on PRBS data: a window
+    constants (the product signal is flat there) and scoring it only inflates the
+    sample count, which is why a window starts just before the first rising edge
+    of the forcing. Measured 2026-09-29 on PRBS data: a window
     of several pulses keeps every constant of a reduced model identifiable at
     a fraction of the cost of the full record.
 
@@ -493,7 +467,7 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     than as a silently wrong column.
 
     **Every channel is resampled onto ONE grid**, spanning the interval all of
-    them cover. This used to be one `resample` call per channel, each building
+    them cover. This used to be one resampling call per channel, each building
     its own grid from its own first stamp -- so index `i` meant a DIFFERENT
     absolute time in each column, and the fitted channel sat against the driving
     ones with a constant offset equal to the mass-stagger. That is a tenth of a
@@ -577,6 +551,7 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
             "too few to fit")
 
     censored, bound = _censoring_for(document, table, observed_species, t_obs[inside])
+    physical, missing = record_log10_scale(document)
     return Run(
         label=document.get("dataset_id", "run"),
         temperature_K=temperature,
@@ -588,6 +563,8 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
         censoring_bound=bound,
         grid_t=grid,
         observed_t=t_obs[inside],
+        physical_log10_scale=physical,
+        scale_missing=tuple(missing),
     )
 
 
