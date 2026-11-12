@@ -68,7 +68,7 @@ SCALE_PIN_NAME = "log10_scale"
 # simulates records can compute it without importing jax or the integrators.
 from .scale import (  # noqa: E402,F401 -- part of this module's public surface
     LOG10_SCALE_BOUNDS, PHYSICAL_SCALE_FIELDS, SCCM_MOLAR_VOLUME_CM3, campaign_physical_scale,
-    physical_log10_scale, record_log10_scale, scale_box,
+    fitted_scale_box, physical_log10_scale, record_log10_scale, scale_box,
 )
 
 
@@ -758,3 +758,86 @@ def axial_censoring(document: dict, table: dict, species: str):
     keep = np.isfinite(stamps) & np.isfinite(values)
     bound = declaration.get("lower_bound")
     return flags[keep] > 0.5, (float(bound) if bound is not None else None)
+
+
+# ----------------------------------------------------------------------------
+# Sorting a fit's provenance inputs into specification, data and seeds.
+#
+# Every tool that rebuilds a fit's residual from its provenance (the profile,
+# the reduction ladder) and the fitter itself has to answer the same question
+# about each input after the specification: is it data, or a seed? A seed is
+# RECORDED but not NEEDED (contract 0.4.0: an anchor is a seed, not audited), so
+# a store may lack it; data is needed, so its absence must refuse. Each tool used
+# to answer this inline, and they drifted: two of them knew a fit anchor
+# (`report.json`, no `dataset.json`) but not a reduction rung's parent seed
+# (`reduce-report.json`, no `dataset.json`) and read the seed as a dataset -- a
+# FileNotFoundError traceback instead of an answer. One definition, here, because
+# this is the module every such tool already imports. Stdlib only.
+# ----------------------------------------------------------------------------
+
+#: Artifact-id prefixes of the tools whose artifacts a fit takes only as SEEDS, never
+#: as data: a fit (its report is an anchor), a profile (its report.json is an anchor
+#: carrying the walk's best point), a reduction (its parent-seed.json). An absent
+#: input with one of these prefixes was a seed, so the residual does not need it.
+SEED_PREFIXES = ("fit", "prof", "red")
+
+ANCHOR = "anchor"            # report.json and no dataset.json
+PARENT_SEED = "parent-seed"  # reduce-report.json and no dataset.json
+ABSENT_SEED = "absent-seed"  # not in this store; a seed by its minting tool
+
+
+class FitInputsError(ValueError):
+    """The fit's inputs cannot be sorted, or a needed one is missing. The message
+    names the input."""
+
+
+@dataclass(frozen=True)
+class FitInputs:
+    #: input 0: the specification (a tcat-spec artifact, or a reduction's child)
+    spec: str
+    #: the data inputs, in provenance order -- the runs the residual is built from
+    data: tuple
+    #: (artifact id, kind, input index) for every seed, kind one of ANCHOR,
+    #: PARENT_SEED, ABSENT_SEED; the index is the input's position in the provenance
+    seeds: tuple
+
+
+def classify_fit_inputs(store, record: dict) -> FitInputs:
+    """Sort `record["inputs"]` (a fit's provenance, or a fit's own `--in` list).
+
+    The rule for a present input after the specification: no `dataset.json` plus
+    `reduce-report.json` is a parent seed, no `dataset.json` plus `report.json` is
+    an anchor, anything else is data. An ABSENT input is a seed when its prefix is
+    a seed-minting tool's (`SEED_PREFIXES`) and refused otherwise, by name, because
+    the residual cannot be rebuilt without it. The fitter itself needs the seed it
+    is given, so it refuses ABSENT_SEED; a tool rebuilding a recorded fit skips it.
+
+    `store` needs `exists(id)` and `get(id) -> path`.
+    """
+    inputs = list(record.get("inputs") or [])
+    if not inputs:
+        raise FitInputsError("the fit's provenance names no inputs; input 0 must be its "
+                             "specification")
+    found, seeds = [], []
+    for index, artifact_id in enumerate(inputs[1:], start=1):
+        if not store.exists(artifact_id):
+            if artifact_id.split("-", 1)[0] in SEED_PREFIXES:
+                seeds.append((artifact_id, ABSENT_SEED, index))
+                continue
+            raise FitInputsError(
+                f"input {index} of the fit ({artifact_id}) is not in this store, and it is "
+                "data, not a seed: the fit's residual cannot be rebuilt without it. Pull it "
+                "into the store first.")
+        directory = Path(store.get(artifact_id))
+        if not (directory / "dataset.json").exists():
+            if (directory / "reduce-report.json").exists():
+                seeds.append((artifact_id, PARENT_SEED, index))
+                continue
+            if (directory / "report.json").exists():
+                seeds.append((artifact_id, ANCHOR, index))
+                continue
+        found.append(artifact_id)
+    if not found:
+        raise FitInputsError("the fit's provenance names no data artifact after the "
+                             "specification")
+    return FitInputs(spec=inputs[0], data=tuple(found), seeds=tuple(seeds))

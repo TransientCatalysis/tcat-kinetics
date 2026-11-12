@@ -98,3 +98,24 @@ def record_log10_scale(document: dict) -> tuple[float | None, list[str]]:
     flow = float(values["total_flow_sccm"]) + float(base.get("injector_sccm") or 0.0)
     return physical_log10_scale(float(values["catalyst_mass_g"]),
                                 float(values["site_density_umol_per_g"]), flow), []
+
+
+def fitted_scale_box(scale_policy: dict | None) -> tuple[float, float]:
+    """The scale box a recorded fit actually used on one run, from its `scale_policy`.
+
+    A tool that rebuilds a fit's problem (a profile walk, a design's prior box) must
+    use the box the fitter enforced, not a second copy of the default: since the
+    `scale` parameter landed the fitter centres the box on the record's physical
+    value, so `LOG10_SCALE_BOUNDS` is the fitter's box only for a record that states
+    none. Read in order: the recorded `bounds`; else a box centred on the recorded
+    `physical_log10_scale` (what the fitter does with one); else the default box --
+    which is also what a report minted before `scale_policy` carried bounds used.
+    """
+    policy = scale_policy or {}
+    bounds = policy.get("bounds")
+    if bounds is not None:
+        lower, upper = (float(b) for b in bounds)
+        if not lower < upper:
+            raise ValueError(f"scale_policy.bounds {bounds!r} is not an interval")
+        return lower, upper
+    return scale_box(policy.get("physical_log10_scale"))

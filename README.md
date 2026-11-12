@@ -39,7 +39,14 @@ JAX clamps an out-of-range index instead of raising.
 
 `compile_integrator` is cached per (mechanism document, solver). A bed specification that
 names no outlet closure gets the conservative `convective` one (`axial.DEFAULT_OUTLET`); the
-reference's `psu` closure has to be asked for. The bed is tested on an INVENTED problem that
+reference's `psu` closure has to be asked for. The superficial velocity defaults to
+`psu-variable` (`axial.DEFAULT_VELOCITY`), which reproduces the reference model's velocity
+treatment: opening the pulsed injector raises the total molar flow, so the velocity rises
+with it and each species is also convected by the resulting expansion gradient. That is a
+physical model, not a numerical artifact of the reference, and it matters most for oxygen,
+whose inlet the pulse dilutes. `velocity: frozen` holds the velocity at its feed value: the
+alternative, cheaper, and useful for measuring how much a fit depends on the expansion
+term. The bed is tested on an INVENTED problem that
 ships with the repository (`tests/make_axial_golden.py`): its default solver bit for bit, and
 its first-order convergence toward Kvaerno5. diffrax is optional, and an error-controlled
 solver without it is a named refusal with the install line.

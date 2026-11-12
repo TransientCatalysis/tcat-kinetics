@@ -4,8 +4,8 @@
   "packages": {
     "tcat_kinetics": {
       "version": "0.2.0",
-      "digest": "c6f85dbbfa80ecabb61968a32101027d489c5f21d292450f2d71626f5d3de9f2",
-      "files": 13
+      "digest": "f653cb5577eb9a59849b0fd11fbb1dc61de46c0f78f1713db6c93811938591bc",
+      "files": 12
     }
   }
 }
