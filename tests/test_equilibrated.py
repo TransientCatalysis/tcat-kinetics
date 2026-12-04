@@ -21,6 +21,17 @@ surface, and a kink in k2 that central differences see at h >= 3e-3 decades.
 Both numbers are identical on the parent, so they are properties of the
 mechanism under this solver at dt = 0.05, not of the DAE; at milder constants
 neither appears and the two paths agree to 3e-7.
+
+2026-11-11: the DAE step's Newton solve starts from the previous solution
+instead of an explicit Euler step through the kinetic steps (the tests under
+"which root" say why). Measured on the cases above: with S1, S5, or both
+equilibrated the coverages are the old ones to rounding (2e-16; 3e-14 under
+the gated solver). With S2 and S3 equilibrated together the old start took the
+root with theta_O < 0 on 62 of 401 rows; the new one takes the non-negative
+root on every row, and agrees with the parent to 2e-7 at m = 8 where the parent
+is itself non-negative. Under SDIRK2 a stage that used to miss its certificate
+at a front, and was retaken by backward Euler, can now converge, so a
+trajectory with S3 equilibrated moves by 2e-2 on those steps.
 """
 
 from __future__ import annotations
@@ -38,10 +49,9 @@ jnp = pytest.importorskip("jax.numpy")
 from tcat_kinetics import integrate as it
 from tcat_kinetics import mechanism as mech_mod
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 PARENT = SPECS / "model-spec-co-ox-reversible-full.json"
 
-pytestmark = pytest.mark.skipif(not PARENT.exists(), reason="spec examples not generated")
 
 #: The step tests' saturated regime, extended to the two reverse constants the
 #: irreversible example lacks (k_4, k_5 modest, so S4/S5 stay mostly forward).
@@ -176,7 +186,7 @@ def test_verify_against_discopt_refuses_an_equilibrated_mechanism_with_discopts_
 def _closure_document():
     closure = SPECS / "model-spec-co-ox-reversible.json"
     if not closure.exists():
-        pytest.skip("closure example not generated")
+        pytest.fail(f"closure example not found at {closure}")
     return json.loads(closure.read_text("utf-8"))
 
 
@@ -260,7 +270,7 @@ def test_a_derived_denominator_constant_is_the_affine_ratio_or_product_of_the_sl
 def _thermo_document():
     thermo_spec = SPECS / "model-spec-co-ox-thermo.json"
     if not thermo_spec.exists():
-        pytest.skip("thermo example not generated")
+        pytest.fail(f"thermo example not found at {thermo_spec}")
     return json.loads(thermo_spec.read_text("utf-8"))
 
 
@@ -315,14 +325,6 @@ def test_the_joint_thermo_model_gives_a_briggs_haldane_constant_an_enthalpy_entr
     np.testing.assert_allclose(k[mech.constant_names.index("Q4a")], expected, atol=1e-12)
 
 
-def test_the_gas_affine_decomposition_refuses_an_equilibrated_step():
-    from tcat_kinetics import axial
-
-    child = mech_mod.from_document(_equilibrated(_parent_document(), 0))
-    with pytest.raises(ValueError, match="gas_affine_terms"):
-        axial.gas_affine_terms(child)
-
-
 # ------------------------------------------------------------ the DAE path
 
 def test_to_discopt_spec_renders_an_equilibrated_step_with_its_Keq_and_validates():
@@ -368,6 +370,158 @@ def test_the_equilibrated_child_is_the_large_rate_limit_of_its_parent(pos, toler
         assert gap < tol, (m, gap)
         gaps.append(gap)
     assert gaps[0] > gaps[1] > gaps[2], gaps
+
+
+# ------------------------------------------- which root: the parent's branch
+#
+# The limit tests above run at constants where the solve has one root to find.
+# These run where it has several, on the smallest mechanism that shows it: a
+# three-step Langmuir-Hinshelwood CO oxidation whose CO adsorption sits at the
+# collision limit. Every constant below is INVENTED, round, and describes no
+# catalyst. Until 2026-11-11 the DAE step started its Newton solve from an
+# explicit Euler step through the kinetic steps; from a clean surface that
+# start put a monolayer of O* where the equilibrated CO* belongs, and the solve
+# converged -- certificate at rounding -- to a root outside the simplex and
+# then to the oxygen-covered surface, where the parent is CO-covered and
+# reacting. The solve now starts from the previous solution.
+
+LH3_STEPS = ("CO + * -> CO*", "O2 + 2 * -> 2 O*", "CO* + O* -> CO2 + 2 *")
+#: log10 constants, per site, mole-fraction basis. K1 = 10^2.5 and K3 = 10^17.5.
+LH3_LOG10_K = {"k1": 12.5, "k_1": 10.0, "k2": 2.0, "k_2": -12.0, "k3": 4.5, "k_3": -13.0}
+
+
+def _lh3(*equilibrated):
+    return mech_mod.from_document({
+        "schema_version": "0.5.0", "spec_id": "lh3", "family": "microkinetic", "name": "lh3",
+        "mechanism": {
+            "sites": [{"name": "*"}],
+            "gas": [{"name": g} for g in ("CO", "O2", "CO2")],
+            "adsorbates": [{"name": "CO*", "site": "*"}, {"name": "O*", "site": "*"}],
+            "steps": [{"equation": eq, "reversible": True,
+                       **({"constraint": {"kind": "equilibrated"}} if i in equilibrated else {})}
+                      for i, eq in enumerate(LH3_STEPS)],
+        },
+    })
+
+
+def _lh3_gas(n=401, period=80):
+    """CO switched between 1% and 3% (rising and falling fronts), O2 at 10%."""
+    t = np.arange(n)
+    co = 0.02 + 0.01 * np.sign(np.sin(2 * np.pi * (t + 0.5) / period))
+    return jnp.asarray(np.column_stack([co, np.full(n, 0.10), np.full(n, 1e-4)]))
+
+
+def _lh3_pair(pos, log10_k):
+    """(parent, child with step `pos` equilibrated, the child's constants, and
+    the parent's constants with that step's SLOWER direction at 10^m)."""
+    parent, child = _lh3(), _lh3(pos)
+    i = pos + 1
+    K = log10_k[f"k{i}"] - log10_k[f"k_{i}"]
+    log10_c = dict(log10_k, **{f"K{i}": K})
+    k_child = 10.0 ** jnp.asarray([log10_c[n] for n in child.constant_names])
+
+    def parent_at(m):
+        fast = dict(log10_k)
+        fast[f"k{i}"], fast[f"k_{i}"] = (m + K, m) if K < 6 else (m, m - K)
+        return 10.0 ** jnp.asarray([fast[n] for n in parent.constant_names])
+
+    return parent, child, k_child, parent_at
+
+
+def _inside_the_simplex(traj, tol=1e-12):
+    return float(traj.min()) >= -tol and float((1.0 - traj.sum(axis=1)).min()) >= -tol
+
+
+@pytest.mark.parametrize("solver, tolerances, co2_rtol", [
+    (it.BACKWARD_EULER_SOLVER, (1e-5, 1e-7, 1e-9), 1e-6),
+    (it.DEFAULT_SOLVER, (1e-5, 1e-6, 1e-6), 1e-2),
+])
+def test_an_equilibrated_adsorption_starts_on_its_parents_branch_from_a_clean_surface(
+        solver, tolerances, co2_rtol):
+    """CO adsorption equilibrated at the constants its parent has it fast at.
+    The child must be where the parent is -- CO-covered and reacting -- from
+    the first step, and the parent at k_-1 = 10^m must converge onto it.
+
+    Backward Euler is held to first order in 1/k, step for step. SDIRK2 is
+    held more loosely: on an instantaneous front it retakes a step by backward
+    Euler when a stage misses its certificate, parent and child need not retake
+    the same steps, and the trace O* coverage (10^-5) that sets the rate then
+    differs by a percent on that one step."""
+    parent, child, k_child, parent_at = _lh3_pair(0, LH3_LOG10_K)
+    y, theta0 = _lh3_gas(), jnp.zeros(2)
+    integrate_c, production_c = it.compile_integrator(child, solver)
+    integrate_p, production_p = it.compile_integrator(parent, solver)
+    traj_c, worst_c = integrate_c(k_child, y, DT, theta0)
+    assert float(worst_c) < 1e-9, float(worst_c)
+    assert _inside_the_simplex(traj_c), (float(traj_c.min()), float((1 - traj_c.sum(axis=1)).min()))
+    assert float(traj_c[1, 0]) > 0.5 and float(traj_c[:, 1].max()) < 1e-3, np.asarray(traj_c[1])
+    gaps = []
+    for m, tol in zip((6, 8, 10), tolerances):
+        traj_p, worst_p = integrate_p(parent_at(m), y, DT, theta0)
+        assert float(worst_p) < 1e-6, (m, float(worst_p))
+        gaps.append(float(jnp.max(jnp.abs(traj_p - traj_c))))
+        assert gaps[-1] < tol, (m, gaps)
+    assert gaps[0] > gaps[1], gaps
+    if solver == it.BACKWARD_EULER_SOLVER:          # first order in 1/k, step for step
+        assert gaps[1] > gaps[2], gaps
+    co2_c = production_c(k_child, y, DT, theta0, "CO2")
+    co2_p = production_p(parent_at(10), y, DT, theta0, "CO2")
+    assert float(jnp.max(co2_c)) > 0.1                  # the reactive branch, not a dead surface
+    assert float(jnp.max(jnp.abs(co2_c[1:] - co2_p[1:]))) < co2_rtol * float(jnp.max(co2_p))
+
+
+@pytest.mark.parametrize("solver, tolerances", [
+    (it.BACKWARD_EULER_SOLVER, (1e-5, 1e-7, 1e-9)),
+    (it.DEFAULT_SOLVER, (1e-5, 1e-6, 1e-6)),
+])
+def test_an_equilibrated_surface_reaction_keeps_its_branch_when_a_fast_kinetic_step_meets_a_front(
+        solver, tolerances):
+    """The surface reaction equilibrated: K3 theta_CO* theta_O* = y_CO2 theta_*^2
+    has a CO-covered branch and an oxygen-covered one. CO adsorption stays
+    kinetic and fast (k1 y dt ~ 10^6), so an explicit step through it at a
+    falling CO front empties the surface of CO*; started there, the solve left
+    for the other branch in one step. The parent never does."""
+    log10_k = dict(LH3_LOG10_K, k1=9.5, k_1=7.0)
+    parent, child, k_child, parent_at = _lh3_pair(2, log10_k)
+    y, theta0 = _lh3_gas(), jnp.zeros(2)
+    integrate_c, _ = it.compile_integrator(child, solver)
+    integrate_p, _ = it.compile_integrator(parent, solver)
+    traj_c, worst_c = integrate_c(k_child, y, DT, theta0)
+    assert float(worst_c) < 1e-9, float(worst_c)
+    assert _inside_the_simplex(traj_c), (float(traj_c.min()), float((1 - traj_c.sum(axis=1)).min()))
+    assert float(traj_c[1:, 0].min()) > 0.5 and float(traj_c[:, 1].max()) < 1e-6
+    gaps = []
+    for m, tol in zip((6, 8, 10), tolerances):
+        traj_p, worst_p = integrate_p(parent_at(m), y, DT, theta0)
+        assert float(worst_p) < 1e-6, (m, float(worst_p))
+        gaps.append(float(jnp.max(jnp.abs(traj_p - traj_c))))
+        assert gaps[-1] < tol, (m, gaps)
+    assert gaps[0] > gaps[1], gaps
+    if solver == it.BACKWARD_EULER_SOLVER:
+        assert gaps[1] > gaps[2], gaps
+
+
+@pytest.mark.parametrize("solver", [it.BACKWARD_EULER_SOLVER, it.DEFAULT_SOLVER])
+def test_an_extent_above_one_monolayer_per_step_converges_and_is_the_parents_rate(solver):
+    """An equilibrated adsorption feeding a fast cycle turns the surface over
+    many times in one step: here O2 adsorption and the surface reaction are
+    fast enough that CO adsorption's extent is tens of monolayers per step.
+    The globalising phase used to clip every extent to one monolayer, on the
+    reasoning that no honest extent is larger; the damped polish could not
+    cover the rest, so the coverages came out right, the multiplier -- the
+    RATE -- did not, and the certificate read the miss as a non-solution."""
+    log10_k = dict(LH3_LOG10_K, k2=5.5, k3=8.5)
+    parent, child, k_child, parent_at = _lh3_pair(0, log10_k)
+    y, theta0 = _lh3_gas(), jnp.zeros(2)
+    integrate_c, production_c = it.compile_integrator(child, solver)
+    _, production_p = it.compile_integrator(parent, solver)
+    traj_c, worst_c = integrate_c(k_child, y, DT, theta0)
+    assert float(worst_c) < 1e-9, float(worst_c)
+    assert _inside_the_simplex(traj_c)
+    co_c = production_c(k_child, y, DT, theta0, "CO")
+    assert float(jnp.max(jnp.abs(co_c))) * DT > 10.0     # CO consumed: monolayers per step
+    co_p = production_p(parent_at(10), y, DT, theta0, "CO")
+    assert float(jnp.max(jnp.abs(co_c[2:] - co_p[2:]))) < 1e-4 * float(jnp.max(jnp.abs(co_p)))
 
 
 def test_production_of_a_gas_released_by_an_equilibrated_step_is_the_multiplier():
@@ -436,7 +590,10 @@ def test_two_equilibrated_steps_sharing_an_intermediate_integrate_from_a_saturat
     rescale that onto theta_* = 0 EXACTLY, and on that edge the S3 row
     (K3 theta_O2* theta_* - theta_O^2) has no derivative in any unknown -- the
     first Newton Jacobian was singular and the trajectory NaN from step 1 at
-    every K3 (2026-09-29). The DAE predictor keeps a vacancy now."""
+    every K3 (2026-09-29). The DAE solve keeps a vacancy since then, and since
+    2026-11-11 it starts from the previous solution, so there is no explicit
+    step left to saturate the surface; the margin still guards a start that is
+    itself saturated, and every projected iterate."""
     child = mech_mod.from_document(_equilibrated(_parent_document(), 1, 2))
     assert child.constant_names == ("k1", "k_1", "K2", "K3", "k4", "k_4", "k5", "k_5")
     integrate, _production = it.compile_integrator(child)

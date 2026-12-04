@@ -1,4 +1,4 @@
-"""The alternative gradientless solvers and the pulse window (2026-09-29, LESSONS 59).
+"""The alternative gradientless solvers and the pulse window (2026-09-29).
 
 SDIRK2 and Kvaerno3 are second- and third-order L-stable schemes beside the
 first-order backward Euler: on a switching feed both must sit closer to an
@@ -25,9 +25,8 @@ from tcat_kinetics import data as _data                  # noqa: E402
 from tcat_kinetics import integrate as it                # noqa: E402
 from tcat_kinetics import mechanism as mech_mod          # noqa: E402
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 IRREV = SPECS / "model-spec-co-ox-irreversible.json"
-pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
 LOG10_K = np.array([5.0, 0.98, 4.0, 1.07, 3.0, 8.0, 3.4, 9.0])
 DT = 0.05
@@ -69,7 +68,7 @@ def test_a_higher_order_solver_sits_closer_to_the_reference_than_backward_euler(
     err_alt = np.max(np.abs(np.asarray(alt)[20:] - ref[20:]))
     # SDIRK2 at the grid: second order, well inside backward Euler. Kvaerno3 at rtol 1e-3
     # controls a RELATIVE error of 1e-3 on coverages of order one: better, not by a
-    # fixed factor (2.3x here; 13x in residual sigma on B29's measured feed, LESSONS 59)
+    # fixed factor (about 2x here; much more, in residual sigma, on a measured PRBS feed)
     factor = 3.0 if solver == it.SDIRK2_SOLVER else 1.0
     assert err_alt < err_be / factor, (err_alt, err_be)
 
@@ -84,7 +83,7 @@ def test_the_alternative_solvers_differentiate_forward_mode_and_agree_with_finit
     J = np.asarray(jax.jacfwd(resid)(p))
     assert np.isfinite(J).all()
     # An error-controlled solver's output moves with its step selection at the level of
-    # its tolerance, so a 1e-5 finite difference measures that noise over h (fragile 42):
+    # its tolerance, so a 1e-5 finite difference measures that noise over h:
     # compare at a step where the change in the solution dominates it.
     h = 1e-5 if solver == it.SDIRK2_SOLVER else 1e-2
     for j in (0, 2, 6):
@@ -158,8 +157,6 @@ def test_the_time_window_scores_only_its_interval_and_simulates_a_buffer_before_
                   | ((t > 55) & (t < 57)), 0.03, 0.0)
     y = np.column_stack([co, np.full(n, 0.19), np.full(n, 0.0)])
     run = _data.Run(label="w", temperature_K=460.0, dt=DT, y=y, observed=np.zeros(n), grid_t=t, observed_t=t)
-    edges = _data.pulse_edges(run, mech.gas)
-    assert np.allclose(edges, [20.05, 30.05, 41.05, 55.05], atol=0.051)
     w = _data.window(run, 19.5, 41.0)
     assert w.observed_t[0] >= 19.5 - 1e-9                          # the dead time is not scored
     assert abs(w.grid_t[0] - (19.5 - _data.PULSE_BUFFER_S)) < DT     # a buffer is simulated
@@ -182,11 +179,14 @@ def test_an_sdirk2_step_that_misses_the_certificate_is_retaken_by_backward_euler
     y = _feed(101)
     k = 10.0 ** jnp.asarray(LOG10_K)
     theta0 = jnp.zeros(len(mech.adsorbates))
+    # `_compile_integrator`, not the cached `compile_integrator`: the patched module
+    # constants are read when the program is TRACED, so a cached program compiled
+    # before the patch would not see them.
     monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", -1.0)
     monkeypatch.setattr(it, "_budget", lambda solver: (20, 20))
-    retaken, _ = it.compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
-    be, _ = it.compile_integrator(mech, it.BACKWARD_EULER_SOLVER)[0](k, y, DT, theta0)
+    retaken, _ = it._compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
+    be, _ = it._compile_integrator(mech, it.BACKWARD_EULER_SOLVER)[0](k, y, DT, theta0)
     np.testing.assert_array_equal(np.asarray(retaken), np.asarray(be))
     monkeypatch.setattr(it, "NEWTON_ADMISSIBLE", 1e-6)
-    second, _ = it.compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
+    second, _ = it._compile_integrator(mech, it.SDIRK2_SOLVER)[0](k, y, DT, theta0)
     assert np.max(np.abs(np.asarray(second) - np.asarray(be))) > 1e-6      # and normally it is not

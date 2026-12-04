@@ -9,7 +9,7 @@ a hoisted jit move the trajectory in the last bits and call it the same solver.
 The recorded `tcat_kinetics` digest dates the golden. When it is not the running
 one, regenerate in the same commit (`tests/make_gradientless_golden.py`): unchanged
 arrays prove the change identity-preserving; moved arrays mean the solver name
-now denotes a different computation, which fragile 2 says is a version decision.
+now denotes a different computation, which is a version decision.
 """
 
 from __future__ import annotations
@@ -28,12 +28,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 GOLDEN = HERE / "fixtures" / "golden_gradientless.npz"
-SPECS = HERE.parents[1] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 
-pytestmark = pytest.mark.skipif(
-    not (GOLDEN.exists() and (SPECS / "model-spec-co-ox-irreversible.json").exists()),
-    reason="golden not built or spec examples not generated; run tests/make_gradientless_golden.py",
-)
 
 
 @pytest.fixture(scope="module")

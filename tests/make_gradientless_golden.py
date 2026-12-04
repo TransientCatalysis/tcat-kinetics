@@ -9,11 +9,10 @@ feed the step tests use, under BOTH named Newton budgets, and the test that read
 it fails when the recorded `tcat_kinetics` digest is not the running one, with
 the instruction to regenerate IN THE SAME COMMIT. Unchanged arrays then prove
 the change identity-preserving; changed arrays say the solver name now denotes
-a different computation (fragile 2), which is a version decision, never a side
+a different computation, which is a version decision, never a side
 effect.
 
-Same shape as `tcat-campaign-coox/scripts/make_axial_golden.py`, for the same
-reason; kept in the library because the gradientless path IS the library's.
+Kept in the library because the gradientless path IS the library's.
 
 Run:
     python tests/make_gradientless_golden.py

@@ -2,8 +2,8 @@
 
 A joint fit gates every trial point on the integrator's certificate. Until
 2026-10-17 it read the trace through `production` and the certificate through
-`integrate`, integrating each trajectory twice (half of every joint residual,
-`WALLTIME-FLOOR-2026-10-16.md`). The combined call is only an optimisation if
+`integrate`, integrating each trajectory twice (half of every joint residual).
+The combined call is only an optimisation if
 both outputs are the ones the two calls gave: the trace BIT FOR BIT, the
 certificate EXACTLY. "Agrees to tolerance" would let a fused program move a fit's
 optimum in the last bits and call it the same solver. Every compile path is
@@ -28,9 +28,8 @@ sys.path.insert(0, str(HERE))
 from tcat_kinetics import integrate as it          # noqa: E402
 from tcat_kinetics import mechanism as mech_mod    # noqa: E402
 
-SPECS = HERE.parents[1] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 IRREV = SPECS / "model-spec-co-ox-irreversible.json"
-pytestmark = pytest.mark.skipif(not IRREV.exists(), reason="spec examples not generated")
 
 
 def _plain():

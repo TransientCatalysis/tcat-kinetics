@@ -7,7 +7,7 @@ whole point, because comparing mechanisms is the science rather than a
 maintenance event.
 
 Why not `discopt.mkm.solve_transient` or `fit_kinetics_transient`? Two measured
-limits, both recorded in the analysis hub's AFFILIATED-TOOLS.md:
+limits:
 
 1. `TransientRun` takes piecewise-constant inlet pressures and solves on a
    collocation mesh whose size follows the **number of input switches**. Our
@@ -38,6 +38,24 @@ import jax.numpy as jnp
 import numpy as np
 
 jax.config.update("jax_enable_x64", True)
+
+
+def require_slot_count(k, n_slots: int, where: str) -> None:
+    """Refuse a constant vector whose length is not the mechanism's slot count.
+
+    JAX CLAMPS an out-of-range index where NumPy raises, so a vector one slot
+    short reads the last constant in the missing slot's place and every rate is
+    computed against a different model with no error (a parameter vector missing
+    its closure slots, or carrying a scale slot it should not). Shapes are static
+    under tracing, so this raises while the program is built and costs nothing per
+    evaluation. Called at the top of every rate body.
+    """
+    shape = jnp.shape(k)
+    if len(shape) != 1 or shape[0] != n_slots:
+        raise ValueError(
+            f"{where}: the constant vector has shape {tuple(shape)}, and this mechanism "
+            f"takes exactly {n_slots} slots (free constants plus derived ones); extend a "
+            "free-length vector with thermo.closure_map(...).extend first")
 
 
 def _denominator_at(step, theta, theta_v, y, k, gas_index):
@@ -100,10 +118,11 @@ def _compile_kinetic_part(mech, kinetic):
     from .mechanism import require_no_quasi_steady
 
     # The shared mass-action body reads a slot for every term; a quasi-steady
-    # reference term has none (fragile 45: k[None] broadcasts). One refusal
+    # reference term has none (k[None] broadcasts under JAX). One refusal
     # here covers compile_rhs, the DAE path, and everything built on them.
     require_no_quasi_steady(mech, "the mass-action rate body")
     n_ads = len(mech.adsorbates)
+    n_slots = mech.n_slots
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
     # The no-projection Newton in `_make_step` leans on the residual being
@@ -144,6 +163,7 @@ def _compile_kinetic_part(mech, kinetic):
         holds exactly by construction instead of being something the integrator
         has to conserve.
         """
+        require_slot_count(k, n_slots, "the mass-action rate body")
         theta_v = 1.0 - jnp.sum(theta)
         out = []
         for step in kinetic:
@@ -223,6 +243,7 @@ def compile_rational_rhs(mech):
                 raise ValueError(f"step {step['name']!r} carries a non-integer exponent {e!r}")
 
     def rates_at(theta, theta_v, y, k):
+        require_slot_count(k, mech.n_slots, "the rational rate body")
         out = []
         for step in mech.steps:
             fwd = k[step["forward_index"]]
@@ -392,6 +413,7 @@ def compile_dae_rhs(mech):
             "independent. Equilibrate a spanning subset.")
 
     def constraint(theta, y, k):
+        require_slot_count(k, mech.n_slots, "the equilibrium constraint rows")
         theta_v = 1.0 - jnp.sum(theta)
         out = []
         for step in equilibrated:
@@ -449,65 +471,66 @@ def compile_dae_rhs(mech):
 #: changes what the solver computes: that is a new solver id, never an edit.
 #: THE BUDGET IS PART OF THE SOLVER'S NAME, because changing it changes the
 #: trajectory. 6+6 was validated at `dt*k ~ 2e3` and is NOT enough at the
-#: constants these campaigns actually fit: measured 2026-09-04 on B29 at the
-#: reported per-temperature optima, the worst backward-Euler residual came back
-#: 9.06 / 3.8e-2 / 1.33 / 8.45 / 5.4e-11 at 186-220 C, against the project's own
-#: admissibility threshold of 1e-6. Four of five trajectories were not solutions
-#: of the equations.
+#: constants real campaigns actually fit: measured 2026-09-04 at the fitted
+#: per-temperature optima of a PRBS campaign, the worst backward-Euler residual
+#: came back orders of magnitude above the admissibility threshold of 1e-6 at
+#: most temperatures. Most of the trajectories were not solutions of the
+#: equations.
 #:
 #: THE CONSEQUENCE IS NOT CONFINED TO DERIVATIVES. An unconverged trajectory is
 #: free to fit the data better than any solution can, and the optimiser finds
-#: that: at 186 C the unconverged point's RSS is 11.8% BELOW the converged one
-#: at the same constants, while at 210 C the converged point is 2.7% better, so
-#: the reported optimum was not even the best available. It also explains why
-#: the AD-vs-FD audit kept disagreeing -- there is no correct derivative of a
-#: trajectory that is not a root, so the IFT tangent linearises a non-solution
-#: while finite differences probe a kink. At the ONE temperature that converged
-#: natively (220 C) the audit returns `ad-verified` with no arbitration at all.
+#: that: at one temperature the unconverged point's RSS was well BELOW the
+#: converged one at the same constants, while at another the converged point
+#: was better, so the reported optimum was not even the best available. It also
+#: explains why the AD-vs-FD audit kept disagreeing -- there is no correct
+#: derivative of a trajectory that is not a root, so the IFT tangent linearises
+#: a non-solution while finite differences probe a kink. Where the trajectory
+#: converged natively the audit returns `ad-verified` with no arbitration at all.
 #:
-#: 20+20 converges to 1e-15 at every temperature and is STABLE at 60+60 (the
-#: measured trajectories are identical), so it is a converged answer rather than
-#: a bigger number.
+#: 20+20 converges to machine precision at every temperature and is STABLE at
+#: 60+60 (the trajectories are identical), so it is a converged answer rather
+#: than a bigger number.
 NEWTON_BUDGETS = {
     "backward-euler-damped-6x6": (6, 6),
     "backward-euler-damped-20x20": (20, 20),
 }
 
-#: The higher-order gradientless solvers (PI, 2026-09-29; measured in LESSONS
-#: 59). Each is a different computation under its own hashed name.
+#: The higher-order gradientless solvers (2026-09-29). Each is a different
+#: computation under its own hashed name.
 #:
 #: `sdirk2-damped-20x40`: Alexander's two-stage SDIRK (L-stable, stiffly
 #: accurate, second order), each stage the backward-Euler step's own Newton
 #: solve, so every algebraic path (lumped, quasi-steady, equilibrated) carries
-#: over. Against an error-controlled reference on B29's measured forcing it is
-#: off by 0.08 residual sigma at the data grid where backward Euler is off by
-#: 0.91. The budget is 20 projected + 40 polish iterations, not backward Euler's
-#: 20 + 20: the second stage starts from an EXTRAPOLATED point, and at the joint
-#: CO2* child's refit endpoint 20 + 20 left a stage at 1.25e-4 where 20 + 30 and
-#: above reach 1.4e-7 (2026-09-29). A step whose stages still miss the
+#: over. Against an error-controlled reference on measured PRBS forcing it is
+#: off by a small fraction of the residual sigma at the data grid where backward
+#: Euler is off by about one sigma. The budget is 20 projected + 40 polish
+#: iterations, not backward Euler's 20 + 20: the second stage starts from an
+#: EXTRAPOLATED point, and at a reduced model's refit endpoint 20 + 20 left a
+#: stage orders of magnitude short of the certificate that 20 + 30 and above
+#: reach (2026-09-29). A step whose stages still miss the
 #: admissibility certificate, or leave the simplex, is retaken by backward Euler
 #: (`_scan_sdirk2`), so this solver never certifies worse than backward Euler.
 #:
 #: `kvaerno3-diffrax-rtol1e-3`: diffrax's Kvaerno3 (L-stable ESDIRK with an
 #: embedded error estimate) under a PID controller at rtol 1e-3, forward-mode
-#: derivatives. 0.07 sigma, backward Euler's residual cost, a 2.6x faster
-#: Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
+#: derivatives. SDIRK2's accuracy at backward Euler's residual cost, with a
+#: faster Jacobian. Mass-action (and Briggs-Haldane) mechanisms only: diffrax solves
 #: ODEs, and an equilibrated extent or a scaled coverage is an algebraic unknown.
 SDIRK2_SOLVER = "sdirk2-damped-20x40"
 
-#: `sdirk2-gated-20x40` (PI, 2026-10-17): the SAME scheme, caps and retake rule
+#: `sdirk2-gated-20x40` (2026-10-17): the SAME scheme, caps and retake rule
 #: as `sdirk2-damped-20x40`, with each Newton phase stopped once it has
 #: converged instead of always running to its cap: the projected phase exits at
 #: max|f| <= GATED_PROJECTED_TOL, the polish at max|f| <= GATED_POLISH_TOL, and
 #: either still stops at 20 / 40. Tangents are unchanged (`custom_root`'s IFT at
-#: the returned root). Measured on notebook 03's joint TST problem at its
-#: optimum: residual 10.5x, Jacobian 5.2x, the whole joint fit 780 -> 140 s;
-#: residual within 1e-11 relative of the capped solve at a fixed point
-#: (`WALLTIME-FLOOR-2026-10-16.md` section 12). Stopping earlier moves the last
+#: the returned root). Measured on a joint multi-temperature TST problem at its
+#: optimum: the residual, the Jacobian and the whole joint fit each several
+#: times faster, with the residual within rounding of the capped solve at a
+#: fixed point. Stopping earlier moves the last
 #: digits of the root, so this is a different computation under its own hashed
-#: name, and the two tolerances are constants of that name (fragile 47), never
+#: name, and the two tolerances are constants of that name, never
 #: knobs. A FIXED smaller budget is not the same thing: at 10x10 SDIRK2's stage
-#: gate retook different steps by backward Euler and the trace moved by 2.8e-4.
+#: gate retook different steps by backward Euler and the trace moved visibly.
 SDIRK2_GATED_SOLVER = "sdirk2-gated-20x40"
 GATED_PROJECTED_TOL = 1e-10
 GATED_POLISH_TOL = 1e-14
@@ -565,8 +588,8 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     a2 = y_n + ((1 - gamma)/gamma)(Y1 - y_n), which is y_n + (1 - gamma) h f(Y1)
     written through the stage identity so the stiff rate is never evaluated
     explicitly (TR-BDF2's trapezoid stage does evaluate it, from the old state,
-    and on a non-equilibrated surface that sent its stage to an unphysical root:
-    ~12 sigma, LESSONS 59). The FIRST step is a backward-Euler step: from a clean
+    and on a non-equilibrated surface that sent its stage to an unphysical root,
+    many residual sigma away). The FIRST step is a backward-Euler step: from a clean
     surface stage 2's starting point extrapolates outside the simplex. The forcing
     at t + gamma h is the linear interpolant of the grid samples.
 
@@ -579,8 +602,8 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     and SDIRK2 does not: on an instantaneous square-wave front at saturating
     constants its second stage converged to a root with theta_O = -0.007 and
     theta_CO2* = -0.015 (2026-09-29), a solution of the scheme and not of the
-    chemistry. On B29's measured feed no step leaves the simplex (0 of 5179 rows
-    at the 186 C optimum), so the fallback costs nothing where the data lives."""
+    chemistry. On a measured PRBS feed at a fitted optimum no step left the
+    simplex, so the fallback costs nothing where the data lives."""
     g = SDIRK2_GAMMA
     extra = (1.0 - g) / g
 
@@ -612,25 +635,25 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
 #: 2026-09-04 it passed no budget and inherited these module globals. Raising
 #: the gradientless default therefore SILENTLY CHANGED THE AXIAL SOLVER while
 #: its declared name -- `backward-euler-damped`, hashed into every axial
-#: artifact id -- stayed the same: one name, two computations, which fragile
-#: point 2 calls the worst failure available here. `tests/test_axial_golden.py`
-#: caught it on the trajectory hash.
+#: artifact id -- stayed the same: one name, two computations, which is the
+#: worst failure available here (a stale artifact under an id that looks
+#: correct). A golden-trajectory test caught it on the trajectory hash.
 #:
 #: READ THIS NARROWLY. It exists to preserve the IDENTITY of the hashed solver
 #: name `backward-euler-damped` -- to keep it meaning what it has always meant --
 #: and NOT to assert that 6+6 converges on the bed.
 #:
 #: An earlier version of this comment claimed the latter, on the evidence of the
-#: golden fixtures' certificates (1.85e-16, 1.02e-16). That is one fixture at
-#: PSU's published constants and it does not generalise: the PSU
-#: axial-dispersion session measured ELEVEN estimability cells at fitted
-#: constants where not one full fit solves the equations, certificates 1.6e-1 to
-#: 1.3e+05, and refining the grid does not rescue them (2/1/0.5/0.25 ms gives
-#: 165/110/1500/1040 -- neither falling nor monotone -- while the objective moves
-#: under 0.4%). So the bed has a non-solution attractor that a Newton budget
-#: cannot reach; that is what `kvaerno5-diffrax` and fragile 35 are for, and it
-#: is a different defect from the gradientless step's, where 6+6 -> 20+20 took
-#: the residual from 9.06 to 1e-15 and held it at 60+60.
+#: golden fixtures' certificates (at machine precision). That is one fixture at
+#: the reference model's constants and it does not generalise: an estimability
+#: sweep on the bed found fitted constants where not one full fit solves the
+#: equations, with certificates many orders above the threshold, and refining
+#: the grid does not rescue them (the certificate is neither falling nor
+#: monotone in the step while the objective barely moves). So the bed has a
+#: non-solution attractor that a Newton budget cannot reach; that is what
+#: `kvaerno5-diffrax` is for, and it is a different defect from the gradientless
+#: step's, where 6+6 -> 20+20 took the residual to machine precision and held
+#: it at 60+60.
 #:
 #: Whether the bed should keep 6+6 is that campaign's question. What this
 #: constant guarantees is only that answering it is a deliberate act with a new
@@ -644,25 +667,22 @@ AXIAL_NEWTON_BUDGET = (6, 6)
 #: solver id is for, and deleting it would strand them.
 BACKWARD_EULER_SOLVER = "backward-euler-damped-20x20"
 
-#: The default is SDIRK2 since 2026-09-29 (PI: "accuracy has been a repeated
-#: footgun in this whole project"). Backward Euler is first order, and on B29's
-#: measured feed its error at the switching fronts is 0.91 of the residual sigma
-#: -- a model-form error of the integrator's making that the fit absorbs into the
-#: constants; SDIRK2 at the same grid is 0.08 sigma for twice the cost (LESSONS 59).
+#: The default is SDIRK2 since 2026-09-29 (accuracy had been a repeated
+#: footgun). Backward Euler is first order, and on a measured PRBS feed its
+#: error at the switching fronts is close to one residual sigma -- a model-form
+#: error of the integrator's making that the fit absorbs into the constants;
+#: SDIRK2 at the same grid is an order of magnitude closer for twice the cost.
 #: Kvaerno3 is as accurate and faster per Jacobian, but its adaptive step
-#: selection makes the objective non-smooth at its tolerance: on the end-to-end
-#: B29 fit the guards found 6 of 9 columns unusable and optimality stalled at
-#: 1e-5, where SDIRK2 kept every column at 8e-9. So it stays a named alternative.
+#: selection makes the objective non-smooth at its tolerance: on an end-to-end
+#: fit the derivative guards refused most columns and optimality stalled early,
+#: where SDIRK2 kept every column. So it stays a named alternative.
 DEFAULT_SOLVER = SDIRK2_SOLVER
 
 #: The worst backward-Euler residual a trajectory may carry and still be read as
-#: a solution. Matches the threshold the axial/PSU chain already gates on.
+#: a solution. Matches the threshold the axial chain already gates on.
 NEWTON_ADMISSIBLE = 1e-6
 
 N_PROJECTED, N_POLISH = NEWTON_BUDGETS[BACKWARD_EULER_SOLVER]
-
-#: Kept for metadata: the total implicit-solve budget per step.
-N_NEWTON = N_PROJECTED + N_POLISH
 
 #: Smooth trust limiter for the polish phase, in coverage units. The simplex
 #: has diameter ~1, so no honest terminal update exceeds this; the limiter is
@@ -753,9 +773,10 @@ def _make_step(dtheta_dt, budget=None, gate=None):
         # unrolled tangent recursion has its own stability boundary, separate
         # from backward Euler's, and past it the sensitivities grow a few tenths
         # of a percent per step -- invisible in any trajectory, e^300 over a
-        # fitting window. Measured on the B29 220 C optimum with k5 on its 1e9
-        # bound: unrolled-AD Jacobian columns reached 1e150 while central finite
-        # differences of the same prediction were O(1e-2). The IFT tangent
+        # fitting window. Measured at a fitted optimum with one constant on its
+        # upper bound: unrolled-AD Jacobian columns overflowed by over a hundred
+        # decades while central finite differences of the same prediction were
+        # small. The IFT tangent
         # inherits the primal's L-stability instead, because it is propagated by
         # the same (I - dt J)^{-1} that damps the state. The IFT is only honest
         # if the primal actually IS a root -- which is what the convergence of
@@ -779,23 +800,23 @@ def _project(theta):
     return jnp.where(total > 1.0, theta / total, theta)
 
 
-#: The vacancy the DAE predictor keeps: the projected guess is scaled onto
-#: ``sum theta <= 1 - margin`` rather than onto the simplex edge. Measured
-#: 2026-09-29 on the reversible-full spec with S2 and S3 equilibrated from a
-#: clean surface at k1 = 10^6.6: the explicit predictor puts 2800 monolayers
-#: of CO* on the surface, `_project` rescales that onto theta_v = 0 EXACTLY,
-#: and on that edge the S3 row (K3 theta_O2* theta_v - theta_O^2) has no
-#: derivative in any unknown -- every factor of both sides is zero -- so the
-#: first Newton Jacobian is singular and the trajectory is NaN from step 1 at
-#: every K3 tried (1e-12.6 to 1e2). One part in a thousand of vacancy at the
-#: guess is enough for Newton; the polish phase is unprojected and the root it
-#: converges to is the same, so this changes where a solve STARTS and never
-#: what it means. Mass-action steps keep `_project`, bit for bit.
+#: The vacancy the DAE solve keeps while it globalises: the start and every
+#: projected iterate are scaled onto ``sum theta <= 1 - margin`` rather than
+#: onto the simplex edge. Measured 2026-09-29 on the reversible-full spec with
+#: S2 and S3 equilibrated from a clean surface at k1 = 10^6.6: a start that
+#: `_project` rescales onto theta_v = 0 EXACTLY sits on an edge where the S3
+#: row (K3 theta_O2* theta_v - theta_O^2) has no derivative in any unknown --
+#: every factor of both sides is zero -- so the first Newton Jacobian is
+#: singular and the trajectory is NaN from step 1 at every K3 tried (1e-12.6
+#: to 1e2). One part in a thousand of vacancy is enough for Newton; the polish
+#: phase is unprojected and the root it converges to is the same, so this
+#: changes where a solve GOES and never what it means. Mass-action steps keep
+#: `_project`, bit for bit.
 DAE_VACANCY_MARGIN = 1e-3
 
 
 def _project_dae(theta):
-    """`_project` with a positive vacancy: the DAE predictor's globalisation."""
+    """`_project` with a positive vacancy: the DAE solve's globalisation."""
     theta = jnp.clip(theta, 0.0, 1.0)
     total = jnp.sum(theta)
     cap = 1.0 - DAE_VACANCY_MARGIN
@@ -803,33 +824,67 @@ def _project_dae(theta):
 
 
 def _project_augmented(x, n_ads):
-    """`_project_dae` on the coverage rows; the extents clipped to one monolayer.
+    """`_project_dae` on the coverage rows; the extents are left where Newton put them.
 
-    An extent is ``dt * rate`` of an equilibrated step -- how much of a site's
-    worth moved through it in one step -- so no honest value exceeds one in
-    magnitude. Globalisation only, exactly as `_project`.
+    The residual is LINEAR in the extents (they enter as ``-S_eq @ xi`` and
+    nowhere else), so the coverages of a Newton iterate never depend on the
+    extents it started from: bounding them protects nothing. Until 2026-11-11
+    they were clipped to one monolayer here, on the reasoning that an extent
+    is ``dt * rate`` and no honest value exceeds one site's worth. That is
+    false for a cycle: an equilibrated adsorption feeding a fast reaction
+    turns the surface over many times in one step. Measured on a three-step
+    Langmuir-Hinshelwood CO oxidation with CO adsorption equilibrated and an
+    extent of tens of monolayers per step: every projected iterate was pinned
+    at one, the polish phase's trust radius could not cover the rest within
+    its budget, and the step returned the right coverages with the wrong
+    multiplier and a certificate of order 100. A box on an extent must never
+    bind on a physical rate. Globalisation only, exactly as `_project`.
     """
-    theta = _project_dae(x[:n_ads])
-    xi = jnp.clip(x[n_ads:], -1.0, 1.0)
-    return jnp.concatenate([theta, xi])
+    return jnp.concatenate([_project_dae(x[:n_ads]), x[n_ads:]])
 
 
 def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     """One backward-Euler step of the index-1 DAE. Same Newton, more unknowns.
 
     Unknowns are ``x = [theta_next, xi]`` with ``xi_e = dt * r_e`` the EXTENT of
-    each equilibrated step over the step (O(coverage), so `TRUST_RADIUS` and
-    the projection mean the same thing on every row). Rows are the coverage
+    each equilibrated step over the step, in coverage units like every other
+    unknown (and unbounded: see `_project_augmented`). Rows are the coverage
     balance -- every species keeps its row, with the equilibrated steps'
     contribution ``S_eq @ xi`` -- and one constraint row per equilibrated step.
     The system is square, so `custom_root` and its implicit-function-theorem
     tangent are used unchanged; the tangent solve is on the augmented Jacobian.
 
-    The extent of the PREVIOUS step seeds the predictor: on a slowly varying
-    forcing the multiplier barely moves, and the projected phase does the rest.
-    A clean surface is not on the equilibrium manifold; backward Euler's first
-    step resolves that (it is L-stable, the algebraic variable jumps), and the
-    certificate says whether it converged.
+    **The solve starts from the previous solution** -- the coverages the step
+    starts from and the extents of the step before -- and NOT from an explicit
+    Euler step through the kinetic steps, which is what the mass-action step
+    uses and what this one used until 2026-11-11. Beside an equilibrated step
+    an explicit step is not a prediction, and the Newton solve it started
+    converged, with a clean certificate, to roots that are not the parent's
+    limit. Two measured cases on a three-step Langmuir-Hinshelwood CO
+    oxidation (CO adsorption, dissociative O2 adsorption, surface reaction):
+
+    * CO adsorption equilibrated, from a clean surface. The explicit step put
+      most of a monolayer of O* on a surface that the equilibrated CO* should
+      already have covered; Newton then converged to a root just OUTSIDE the
+      simplex (theta_CO* and the vacancy slightly negative, theta_O* slightly
+      above one) and the trajectory stayed on the oxygen-covered surface, rate
+      zero, where the six-constant parent at the same constants sits on the
+      CO-covered reactive branch.
+    * The surface reaction equilibrated (K theta_CO* theta_O* = y theta_v^2, a
+      constraint with two branches), CO adsorption kinetic and fast. At a
+      falling CO front the explicit step through the fast adsorption emptied
+      the surface of CO*, and the solve crossed to the other branch in one
+      step, again through a root with a negative vacancy.
+
+    The previous solution is on the branch the trajectory is on, which is the
+    whole of what a start has to be: the residual and the budget are unchanged,
+    so a solve that reached the parent's limit before reaches the same root,
+    and this changes where a solve STARTS and never what it means. From a
+    clean surface the start is the clean surface, where `compile_dae_rhs` has
+    already required the augmented Jacobian to be nonsingular. A clean surface
+    is not on the equilibrium manifold; backward Euler's first step resolves
+    that (it is L-stable, the algebraic variable jumps), and the certificate
+    says whether it converged.
 
     Returns ``(theta_next, xi_next, resnorm)``.
     """
@@ -837,8 +892,7 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     gate_projected, gate_polish = gate or (None, None)
 
     def _step(theta, xi, y1, k, dt):
-        theta_guess = _project_dae(theta + dt * rhs_kin(theta, y1, k) + S_eq @ xi)
-        guess = jnp.concatenate([theta_guess, xi])
+        guess = jnp.concatenate([_project_dae(theta), xi])
 
         def residual(x):
             th, ext = x[:n_ads], x[n_ads:]
@@ -870,7 +924,40 @@ def _make_dae_step(rhs_kin, S_eq, constraint, n_ads, budget=None, gate=None):
     return _step
 
 
+#: Compiled integrators, keyed by the mechanism's DOCUMENT (canonical JSON) and the
+#: solver name. Every fitter, reduction rung and design candidate used to compile its
+#: own copy of the same program for the same mechanism -- a fresh trace and XLA
+#: compile each time. The compiled functions are pure in their arguments, and the
+#: document is everything the structure is built from, so a hit returns exactly the
+#: program a miss would build. Bounded: least recently used entries are dropped.
+_INTEGRATOR_CACHE: "dict[tuple[str, str], tuple]" = {}
+_INTEGRATOR_CACHE_SIZE = 32
+
+
+def _integrator_key(mech, solver) -> tuple[str, str]:
+    import json
+
+    return json.dumps(mech.document, sort_keys=True, default=str), str(solver)
+
+
 def compile_integrator(mech, solver=DEFAULT_SOLVER):
+    """``(integrate, production)`` for one mechanism and solver, compiled once.
+
+    See `_compile_integrator` for what they compute; this caches it per
+    (mechanism document, solver) so callers that build the same integrator many
+    times share one compiled program.
+    """
+    key = _integrator_key(mech, solver)
+    hit = _INTEGRATOR_CACHE.pop(key, None)
+    if hit is None:
+        hit = _compile_integrator(mech, solver)
+    _INTEGRATOR_CACHE[key] = hit                    # most recently used last
+    while len(_INTEGRATOR_CACHE) > _INTEGRATOR_CACHE_SIZE:
+        _INTEGRATOR_CACHE.pop(next(iter(_INTEGRATOR_CACHE)))
+    return hit
+
+
+def _compile_integrator(mech, solver=DEFAULT_SOLVER):
     """Compile ``(integrate, production)`` for one mechanism.
 
     `integrate(k, y, dt, theta0)` returns ``(trajectory, newton_residual_max)``;
@@ -888,7 +975,7 @@ def compile_integrator(mech, solver=DEFAULT_SOLVER):
     from the SAME integration: a fitter that gates every trial point on the
     certificate used to integrate each trajectory twice, once for the trace and
     once for the certificate -- half the cost of every joint residual (measured
-    2026-10-16, `WALLTIME-FLOOR-2026-10-16.md`). The default keeps the program
+    2026-10-16). The default keeps the program
     that every golden was recorded on, unchanged.
 
     A mechanism with quasi-equilibrated steps takes the DAE path
@@ -1164,6 +1251,7 @@ def compile_quasi_steady_rhs(mech):
         return value
 
     def rates(theta_s, w, y, k, theta_v=None):
+        require_slot_count(k, mech.n_slots, "the quasi-steady rate body")
         out = []
         for step in mech.steps:
             net = term(step, "forward", theta_s, w, y, k, theta_v)
@@ -1189,7 +1277,7 @@ def _make_quasi_steady_step(parts, n_q, budget=None, gate=None):
     """One backward-Euler step with the quasi-steady species' ln w as unknowns.
 
     Unknowns ``x = [theta_s, z]``, z = ln w (positive by construction, the
-    fragile 52 rule for a quantity that must stay positive). Rows: the
+    log-variable rule for a quantity that must stay positive). Rows: the
     backward-Euler balance of every remaining adsorbate; for each quasi-steady
     ADSORBATE its balance times dt (an extent, so the certificate reads in
     coverage units); for the vacancy the site balance sum(theta_s) - 1. These
@@ -1202,9 +1290,9 @@ def _make_quasi_steady_step(parts, n_q, budget=None, gate=None):
     Where the vacancy is NOT quasi-steady it is carried too, as one more
     unknown z_v = ln theta_v with the site balance exp(z_v) + sum theta_s = 1
     as a row (`_make_rational_step`'s trick). Measured 2026-09-29: vanishing O*
-    on the merged 186 C fit at its refit point (k1 at the 8.5 cap, a free
-    vacancy of ~1e-6) with the vacancy as a remainder gave a certificate of
-    6.5e62 -- every O* producer carries theta_v, and a remainder of order 1e-6
+    on a reduced fit at its refit point (an adsorption constant at its cap, a
+    nearly saturated surface) with the vacancy as a remainder gave a certificate
+    that overflowed -- every O* producer carries theta_v, and a tiny remainder
     is where Newton on the coverages cannot resolve it. In log it is ordinary.
 
     A clean surface is not on the manifold when the vacancy is quasi-steady
@@ -1392,6 +1480,21 @@ def _compile_quasi_steady_integrator(mech, solver):
 
 
 
+def import_diffrax(solver: str):
+    """diffrax, or a refusal naming the solver that needs it and the install line.
+
+    diffrax is an optional dependency (the `adaptive` extra): the error-controlled
+    solvers are registered and hashed by name, and a bare `import diffrax` used to
+    surface as a ModuleNotFoundError traceback from inside a fit."""
+    try:
+        import diffrax
+    except ImportError as exc:
+        raise ValueError(
+            f"solver {solver!r} needs diffrax, which is not installed: "
+            "pip install 'tcat-kinetics[adaptive]'") from exc
+    return diffrax
+
+
 def _compile_kvaerno3_integrator(mech):
     """`compile_integrator` on diffrax Kvaerno3 under a PID controller.
 
@@ -1399,12 +1502,12 @@ def _compile_kvaerno3_integrator(mech):
     backward-Euler step reads the right-hand sample; an error-controlled solver
     needs a function of time). The certificate is 0 for a successful, finite
     solve and +inf otherwise, so the fitters' 1e-6 gate reads it unchanged; an
-    error-controlled solver's rejected steps are cost, not failure (fragile 35),
-    and a failed stage solve can leave `sol.result` successful with NaN output
-    (fragile 38), hence the finiteness test. Forward-mode derivatives
+    error-controlled solver's rejected steps are cost, not failure,
+    and a failed stage solve can leave `sol.result` successful with NaN output,
+    hence the finiteness test. Forward-mode derivatives
     (`diffrax.ForwardMode`), which is what every fitter here takes.
     """
-    import diffrax
+    diffrax = import_diffrax(KVAERNO3_SOLVER)
 
     from .adaptive import _fail_soft
 

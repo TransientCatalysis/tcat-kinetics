@@ -4,8 +4,8 @@ title: "tcat-kinetics: mechanisms, integrators (gradientless, axially dispersed 
 abstract: >-
   Shared numerics for the TransientCatalysis tool spokes. A library: it computes and mints no artifacts; every tool that imports it declares it, so its source digest folds into that tool's identity.
 type: software
-version: 0.1.0
-date-released: "2026-09-09"
+version: 0.2.0
+date-released: "2026-11-12"
 license: MIT
 repository-code: "https://github.com/TransientCatalysis/tcat-kinetics"
 keywords:

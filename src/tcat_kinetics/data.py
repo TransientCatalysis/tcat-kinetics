@@ -7,9 +7,8 @@ place.
 
 from __future__ import annotations
 
-import jax
 import jax.numpy as jnp
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from . import integrate as _int
 from . import thermo as _thermo
 
@@ -25,7 +24,7 @@ import numpy as np
 #: of a run, and the simultaneous transcription needs it as much as the fitter does.
 #: Which channels each fitting mode scores. Oxygen is deliberately absent from
 #: both: the reference implementation carries it in the residual with a zero
-#: weight (WO2 = ... * 0 in objlqsf.m), i.e. PSU fit CO and CO2 only, and this
+#: weight (WO2 = ... * 0 in objlqsf.m), i.e. it fits CO and CO2 only, and this
 #: module makes that choice explicit rather than inherited.
 FIT_CHANNELS = {"co2": ("CO2",), "co-and-co2": ("CO", "CO2")}
 
@@ -62,23 +61,16 @@ def constant_bounds(mech):
         rows.append([float(bounds[0]), float(bounds[1])])
     return np.array(rows)
 
-#: log10 bounds on the site-count scale factor, sites per total molar flow.
-#:
-#: The observable is ``S * k5 * theta_CO2``, so S and k5 are degenerate: only
-#: their product is determined by the data. Left free over many decades the
-#: optimiser walks that degeneracy into a region where the ODE stops being
-#: integrable, and every subsequent run fails at its initial point. S is not
-#: really unknown, though -- it is catalyst mass times site density over molar
-#: flow, and only the site density is uncertain. So it is bounded by physics.
-#:
-#: For this campaign the computed value is 10^-3.8 (see `physical_log10_scale`).
-#: These bounds allow a hundredfold error in the site density either way, which
-#: is far more than any plausible chemisorption uncertainty, and still keeps the
-#: fit out of the degenerate region.
-LOG10_SCALE_BOUNDS = (-6.0, -1.5)
-
 #: The name the site-count scale factor answers to in a `pins` mapping.
 SCALE_PIN_NAME = "log10_scale"
+
+# The site-count scale's physics lives in `scale` (numpy only), so a data spoke that
+# simulates records can compute it without importing jax or the integrators.
+from .scale import (  # noqa: E402,F401 -- part of this module's public surface
+    LOG10_SCALE_BOUNDS, PHYSICAL_SCALE_FIELDS, SCCM_MOLAR_VOLUME_CM3, campaign_physical_scale,
+    fitted_scale_box, physical_log10_scale, record_log10_scale, scale_box,
+)
+
 
 #: How to score a residual at a point whose observation is a BOUND rather than a
 #: measurement. Not a style choice: on this corpus 18.4% of the fitted channel is
@@ -121,6 +113,10 @@ class Run:
     #: whose observed trace was generated on the grid, and is why the tests that
     #: build a `Run` positionally still mean what they meant.
     observed_t: np.ndarray = None
+    #: log10 sites per total molar flow from the record (`record_log10_scale`), or
+    #: None with the record fields that were missing in `scale_missing`.
+    physical_log10_scale: float = None
+    scale_missing: tuple = ()
 
     def __post_init__(self):
         n_grid = np.asarray(self.y).shape[0]
@@ -183,19 +179,6 @@ class Run:
             return 0.0
         return float(self.censored.mean())
 
-def resample(t, values, dt):
-    """Put an irregularly sampled channel on a uniform grid.
-
-    Necessary because the integrator takes a fixed step, and honest because the
-    source really is irregular: the MS cycle wanders between 277 and 359 ms
-    against a 280 ms nominal. Linear interpolation, which is what the reference
-    notebook uses.
-    """
-    t = np.asarray(t, dtype=float)
-    values = np.asarray(values, dtype=float)
-    grid = np.arange(t[0], t[-1], dt)
-    return grid, np.interp(grid, t, values)
-
 def _make_residual(mech, run, censoring="ignore", solver=None):
     """Residual function for one mechanism and one run, differentiable in JAX.
 
@@ -227,7 +210,7 @@ def _make_residual(mech, run, censoring="ignore", solver=None):
 
     WHEN THIS IS A NO-OP, which is worth knowing before reaching for it. The
     one-sided residual differs from the plain one only where the model predicts
-    BELOW the bound. For the PSU CO-oxidation data the bound is exactly zero and
+    BELOW the bound. For the CO-oxidation data this was written on the bound is exactly zero and
     the irreversible mechanism's CO2 production is a rate constant times a
     non-negative coverage, so the prediction is never below it and the two
     treatments coincide exactly. The consequence is not a limitation of this code
@@ -383,7 +366,7 @@ def read_table(directory: Path) -> dict[str, np.ndarray]:
         raise ValueError(f"{csvs[0]} has no data rows")
     # An empty cell becomes NaN, not zero. One campaign's export carries no
     # elapsed clock at all, and zero is a perfectly plausible timestamp -- so
-    # coercing the gap would put 33,000 simultaneous samples at t = 0 rather
+    # coercing the gap would put every sample of the run at t = 0 rather
     # than failing or propagating.
     return {
         name: np.array([float(r[name]) if r[name] not in ("", None) else np.nan
@@ -429,18 +412,9 @@ def applied_correction_refs(document: dict) -> set[str]:
 #: Seconds of the pre-pulse feed simulated, not scored, before the first pulse
 #: of a windowed run: the surface starts clean at the window's first row and
 #: relaxes to its pre-pulse state (adsorption under the O2 feed is complete in
-#: well under a second at every B29 temperature). A constant of the window,
+#: well under a second at the temperatures fitted so far). A constant of the window,
 #: hashed through the tool's `pulses` parameter.
 PULSE_BUFFER_S = 5.0
-
-
-def pulse_edges(run, gas, species="CO"):
-    """Times of the rising edges of one gas channel of a run's forcing
-    (threshold at the midpoint of its range)."""
-    col = np.asarray(run.y)[:, list(gas).index(species)]
-    high = col > 0.5 * (col.min() + col.max())
-    rise = np.flatnonzero(np.diff(high.astype(int)) > 0) + 1
-    return np.asarray(run.grid_t)[rise]
 
 
 def window(run, start_time=None, end_time=None, *, buffer_s=PULSE_BUFFER_S):
@@ -451,11 +425,11 @@ def window(run, start_time=None, end_time=None, *, buffer_s=PULSE_BUFFER_S):
     clean surface, so the initial condition has washed out by the first scored
     stamp. Either bound may be None: the record's own start or end. The steady
     dead time before the first forcing pulse carries no information about the
-    constants (the CO2 signal is flat there) and scoring it only inflates the
-    sample count, which is why the notebooks start just before the first rising
-    edge (`pulse_edges` finds it). Measured 2026-09-29 on B29 at 186 C: nine
-    pulses keep every constant of the reduced five-constant model identifiable
-    at about half the cost of the full record (LESSONS 59).
+    constants (the product signal is flat there) and scoring it only inflates the
+    sample count, which is why a window starts just before the first rising edge
+    of the forcing. Measured 2026-09-29 on PRBS data: a window
+    of several pulses keeps every constant of a reduced model identifiable at
+    a fraction of the cost of the full record.
 
     The buffer washes out a clean-surface start. Before the first pulse the
     surface relaxes under a constant feed, so 5 s is ample; a start_time in the
@@ -493,14 +467,14 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     than as a silently wrong column.
 
     **Every channel is resampled onto ONE grid**, spanning the interval all of
-    them cover. This used to be one `resample` call per channel, each building
+    them cover. This used to be one resampling call per channel, each building
     its own grid from its own first stamp -- so index `i` meant a DIFFERENT
     absolute time in each column, and the fitted channel sat against the driving
-    ones with a constant offset equal to the mass-stagger. On this campaign that
-    is 0.1135 s between CO2 and CO, and it is not a rounding error: measured
-    2026-08-31 at a fixed parameter vector on a 9 s window, rolling the observed
-    channel back by the 2 samples the stagger amounts to took CO2 R2 from 0.688
-    to 0.834, with a sharp peak there and nowhere else. Every differential fit
+    ones with a constant offset equal to the mass-stagger. That is a tenth of a
+    second or so between two masses of one scan, and it is not a rounding error:
+    measured 2026-08-31 at a fixed parameter vector on a short window, rolling the
+    observed channel back by the samples the stagger amounts to raised the CO2
+    R2 markedly, with a sharp peak there and nowhere else. Every differential fit
     in this tree was absorbing that lag into its rate constants.
 
     The axial path never had this: `axial_fit.axial_run_from` keeps each
@@ -555,19 +529,19 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
     # entry per measurement and the model can be interpolated down to it.
     #
     # Resampling the fitted channel up onto the grid instead -- which this did
-    # until 2026-09-03 -- has two consequences, both measured on B29. (a) The
-    # objective becomes a function of `dt`: at dt=0.05 a 933-sample run scores
-    # 5,268 residual points and at dt=0.01 it scores 26,340, so refining the step
-    # changes what is being minimised rather than only how accurately it is
-    # integrated. That is why the fitted constants moved a median 1.5 decades
-    # across a dt sweep while mean R2 moved 0.007. (b) Replicating each datum ~m
-    # times leaves s^2 alone but scales J^T J by m, so every standard error came
-    # out sqrt(m) too small -- 2.4x at dt=0.05, 5.3x at dt=0.01.
+    # until 2026-09-03 -- has two consequences, both measured on real PRBS runs.
+    # (a) The objective becomes a function of `dt`: a finer step scores
+    # proportionally more residual points from the same samples, so refining the
+    # step changes what is being minimised rather than only how accurately it is
+    # integrated. That is why the fitted constants moved by more than a decade
+    # across a dt sweep while the fit quality barely moved. (b) Replicating each
+    # datum ~m times leaves s^2 alone but scales J^T J by m, so every standard
+    # error came out sqrt(m) too small -- a factor of several at the steps used.
     #
-    # The companion notebook had this right from the start, and so does this
-    # tree's own axial path (`axial_fit.axial_run_from`). The one-grid rule of
-    # fragile point 25 is UNCHANGED and still load-bearing: it is about the
-    # DRIVING channels sharing a clock with each other, which they still do.
+    # The axial path (`axial_fit.axial_run_from` in tcat-fit) had this right from
+    # the start. The one-grid rule above is UNCHANGED and still load-bearing: it
+    # is about the DRIVING channels sharing a clock with each other, which they
+    # still do.
     t_obs, v_obs = present[observed_species]
     inside = (t_obs >= grid[0]) & (t_obs <= grid[-1])
     if inside.sum() < 16:
@@ -577,6 +551,7 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
             "too few to fit")
 
     censored, bound = _censoring_for(document, table, observed_species, t_obs[inside])
+    physical, missing = record_log10_scale(document)
     return Run(
         label=document.get("dataset_id", "run"),
         temperature_K=temperature,
@@ -588,6 +563,8 @@ def run_from(mech, document, table, dt, observed_species="CO2"):
         censoring_bound=bound,
         grid_t=grid,
         observed_t=t_obs[inside],
+        physical_log10_scale=physical,
+        scale_missing=tuple(missing),
     )
 
 
@@ -632,9 +609,17 @@ def _censoring_for(document, table, observed_species, target_t):
     # describes must sit on the SAME times, and rebuilding them here from this
     # channel's own first stamp is exactly the per-channel-clock error that
     # `run_from` avoids.
-    upper = np.clip(np.searchsorted(source_t, target_t), 0, len(flags) - 1)
-    lower = np.clip(upper - 1, 0, len(flags) - 1)
-    return flags[lower] & flags[upper], float(censoring.get("lower_bound", 0.0))
+    #
+    # A target time that IS a source stamp takes that sample's own flag. The
+    # bracketing rule alone read an exact stamp as bracketed by the sample before
+    # it (searchsorted's left side), so the first sample of every censored stretch
+    # -- and every isolated censored sample -- was dropped from the mask.
+    target_t = np.asarray(target_t, dtype=float)
+    index = np.clip(np.searchsorted(source_t, target_t), 0, len(flags) - 1)
+    exact = source_t[index] == target_t
+    lower = np.clip(index - 1, 0, len(flags) - 1)
+    bracketed = flags[lower] & flags[index]
+    return np.where(exact, flags[index], bracketed), float(censoring.get("lower_bound", 0.0))
 
 
 # --------------------------------------------------------------------------- #
@@ -646,8 +631,8 @@ def bed_from(document: dict):
 
     Sibling of `temperature_K`: same document, one key over. The bed block was
     added to the protocol schema precisely because a reactor model cannot run
-    without it and the numbers previously existed only inside PSU's analysis
-    code -- so its absence here is a data gap to be named, not defaulted around.
+    without it and the numbers previously existed only inside the reference
+    analysis code -- so its absence here is a data gap to be named, not defaulted around.
     """
     from . import axial
 
@@ -688,9 +673,9 @@ def axial_conditions(document: dict) -> dict:
     """Everything `axial.build_operators` and `inlet.reconstruct` need.
 
     NAMING TRAP, recorded where the code lives: the workbook's -- and therefore
-    the record's -- `total_flow_sccm` is the CARRIER flow (PSU's QN, 100 sccm).
-    The flow through the bed is carrier + injector, which is what the fixture's
-    QT = 107.53 sccm confirms. Renaming the record field would misstate what the
+    the record's -- `total_flow_sccm` is the CARRIER flow (the reference model's QN).
+    The flow through the bed is carrier + injector, which is what the reference
+    model's QT confirms. Renaming the record field would misstate what the
     workbook says; converting here keeps the record honest and the model right.
     """
     base = document.get("protocol", {}).get("base_conditions", {})
@@ -714,11 +699,11 @@ def axial_conditions(document: dict) -> dict:
         "injector_mol_frac": injector_mol_frac,
         "carrier": base.get("carrier", "He"),
         # SECOND TRAP, same origin: `feed_mol_frac` mixes two conventions. The
-        # steady species' value (O2: 0.2) is the CARRIER stream's own fraction --
-        # PSU's fO2, straight from the workbook -- while the tracer's (Ar: 0.0035)
-        # is the measured MIXED-feed fraction, fAr x QS/QT. The fixture confirms
-        # both readings (yO2 feed = 0.186 = 0.2 x 100/107.5; yAr = 0.0035). So the
-        # carrier composition is taken verbatim, not re-inflated.
+        # steady species' value (O2) is the CARRIER stream's own fraction --
+        # the reference model's fO2, straight from the workbook -- while the
+        # tracer's (Ar) is the measured MIXED-feed fraction, fAr x QS/QT. The
+        # reference trajectory confirms both readings. So the carrier
+        # composition is taken verbatim, not re-inflated.
         "carrier_mol_frac": {
             name: value for name, value in feed_mol_frac.items()
             if name not in injector_mol_frac
@@ -763,10 +748,96 @@ def axial_censoring(document: dict, table: dict, species: str):
         return None, None
     flag_column = declaration.get("flag_column")
     if not flag_column or flag_column not in table:
-        return None, None
+        raise ValueError(
+            f"dataset {document.get('dataset_id')} declares {species} ({y_col}) as "
+            f"censored but its flag column {flag_column!r} is not in the data; the "
+            "declaration cannot be acted on without the mask")
     stamps = np.asarray(table[t_col], dtype=float)
     values = np.asarray(table[y_col], dtype=float)
     flags = np.asarray(table[flag_column], dtype=float)
     keep = np.isfinite(stamps) & np.isfinite(values)
     bound = declaration.get("lower_bound")
     return flags[keep] > 0.5, (float(bound) if bound is not None else None)
+
+
+# ----------------------------------------------------------------------------
+# Sorting a fit's provenance inputs into specification, data and seeds.
+#
+# Every tool that rebuilds a fit's residual from its provenance (the profile,
+# the reduction ladder) and the fitter itself has to answer the same question
+# about each input after the specification: is it data, or a seed? A seed is
+# RECORDED but not NEEDED (contract 0.4.0: an anchor is a seed, not audited), so
+# a store may lack it; data is needed, so its absence must refuse. Each tool used
+# to answer this inline, and they drifted: two of them knew a fit anchor
+# (`report.json`, no `dataset.json`) but not a reduction rung's parent seed
+# (`reduce-report.json`, no `dataset.json`) and read the seed as a dataset -- a
+# FileNotFoundError traceback instead of an answer. One definition, here, because
+# this is the module every such tool already imports. Stdlib only.
+# ----------------------------------------------------------------------------
+
+#: Artifact-id prefixes of the tools whose artifacts a fit takes only as SEEDS, never
+#: as data: a fit (its report is an anchor), a profile (its report.json is an anchor
+#: carrying the walk's best point), a reduction (its parent-seed.json). An absent
+#: input with one of these prefixes was a seed, so the residual does not need it.
+SEED_PREFIXES = ("fit", "prof", "red")
+
+ANCHOR = "anchor"            # report.json and no dataset.json
+PARENT_SEED = "parent-seed"  # reduce-report.json and no dataset.json
+ABSENT_SEED = "absent-seed"  # not in this store; a seed by its minting tool
+
+
+class FitInputsError(ValueError):
+    """The fit's inputs cannot be sorted, or a needed one is missing. The message
+    names the input."""
+
+
+@dataclass(frozen=True)
+class FitInputs:
+    #: input 0: the specification (a tcat-spec artifact, or a reduction's child)
+    spec: str
+    #: the data inputs, in provenance order -- the runs the residual is built from
+    data: tuple
+    #: (artifact id, kind, input index) for every seed, kind one of ANCHOR,
+    #: PARENT_SEED, ABSENT_SEED; the index is the input's position in the provenance
+    seeds: tuple
+
+
+def classify_fit_inputs(store, record: dict) -> FitInputs:
+    """Sort `record["inputs"]` (a fit's provenance, or a fit's own `--in` list).
+
+    The rule for a present input after the specification: no `dataset.json` plus
+    `reduce-report.json` is a parent seed, no `dataset.json` plus `report.json` is
+    an anchor, anything else is data. An ABSENT input is a seed when its prefix is
+    a seed-minting tool's (`SEED_PREFIXES`) and refused otherwise, by name, because
+    the residual cannot be rebuilt without it. The fitter itself needs the seed it
+    is given, so it refuses ABSENT_SEED; a tool rebuilding a recorded fit skips it.
+
+    `store` needs `exists(id)` and `get(id) -> path`.
+    """
+    inputs = list(record.get("inputs") or [])
+    if not inputs:
+        raise FitInputsError("the fit's provenance names no inputs; input 0 must be its "
+                             "specification")
+    found, seeds = [], []
+    for index, artifact_id in enumerate(inputs[1:], start=1):
+        if not store.exists(artifact_id):
+            if artifact_id.split("-", 1)[0] in SEED_PREFIXES:
+                seeds.append((artifact_id, ABSENT_SEED, index))
+                continue
+            raise FitInputsError(
+                f"input {index} of the fit ({artifact_id}) is not in this store, and it is "
+                "data, not a seed: the fit's residual cannot be rebuilt without it. Pull it "
+                "into the store first.")
+        directory = Path(store.get(artifact_id))
+        if not (directory / "dataset.json").exists():
+            if (directory / "reduce-report.json").exists():
+                seeds.append((artifact_id, PARENT_SEED, index))
+                continue
+            if (directory / "report.json").exists():
+                seeds.append((artifact_id, ANCHOR, index))
+                continue
+        found.append(artifact_id)
+    if not found:
+        raise FitInputsError("the fit's provenance names no data artifact after the "
+                             "specification")
+    return FitInputs(spec=inputs[0], data=tuple(found), seeds=tuple(seeds))

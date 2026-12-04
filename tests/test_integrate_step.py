@@ -22,12 +22,8 @@ jnp = pytest.importorskip("jax.numpy")
 from tcat_kinetics import integrate as it
 from tcat_kinetics import mechanism as mech_mod
 
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+from _examples import SPECS
 
-pytestmark = pytest.mark.skipif(
-    not (SPECS / "model-spec-co-ox-irreversible.json").exists(),
-    reason="spec examples not generated",
-)
 
 #: A saturating regime: k1 = 10^6.6 drives CO coverage toward the site limit,
 #: which is where the old step's projection went active and its tangents lied.

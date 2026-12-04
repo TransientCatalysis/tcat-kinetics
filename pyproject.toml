@@ -1,36 +1,59 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tcat-kinetics"
-version = "0.1.0"
+dynamic = ["version"]
 description = "The kinetics library behind the tcat tools: mechanisms, integrators (gradientless, axially dispersed bed, error-controlled), transport, inlet reconstruction, thermochemistry. Mints nothing."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "A. J. Medford", email = "ajm@gatech.edu" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
 # The tool standard for the SDK and declarations; tcat-* siblings are on GitHub, not
 # PyPI -- install them from git first (CI shows the order), or editable from a checkout.
+# The integrators need jax and scipy; `tcat_kinetics.scale` alone needs only numpy.
 dependencies = [
-    "tcat-tool-standard>=0.5",
-    "numpy",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "jax>=0.4.30",
 ]
 
 [project.optional-dependencies]
-fit = ["numpy", "scipy", "jax>=0.4", "discopt>=0.8"]
+# discopt-mkm (the cross-check and the structural validator) is imported lazily.
+fit = ["discopt>=0.8"]
+# kvaerno5-diffrax (the bed) and kvaerno3-diffrax-rtol1e-3; diffrax is Apache-2.0.
 adaptive = ["diffrax>=0.7"]
-dev = ["pytest>=7"]
+# The tests read the golden fixtures' digest through the standards.
+dev = ["pytest>=7", "tcat-tool-standard>=0.7", "tcat-data-standard>=0.12"]
 
 [project.urls]
 Homepage = "https://github.com/TransientCatalysis/tcat-kinetics"
 "Tool standard" = "https://github.com/TransientCatalysis/tcat-tool-standard"
-"Campaign that uses it" = "https://github.com/TransientCatalysis/tcat-campaign-coox"
+
+[tool.setuptools.dynamic]
+# One source of truth: the package's own `__version__`, read without importing it.
+version = { attr = "tcat_kinetics.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# `setup.py` writes `_tcat_build.json` (the commit a wheel was built from) into the
+# package, so a wheel install can name its commit; editable installs are unchanged.
 [tool.setuptools.package-data]
+tcat_kinetics = ["_tcat_build.json"]
 "*" = ["*.json"]
 
 [tool.pytest.ini_options]

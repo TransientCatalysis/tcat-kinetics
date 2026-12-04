@@ -5,10 +5,10 @@ Structure in code, every number from a named correlation -- the same convention
 correlation coefficient buried in an expression is invisible to anyone deciding
 whether it applies to their bed.
 
-**These functions are the reference implementation's, not a textbook's.** Where a
-choice existed, PSU's is taken, because the M3 milestone is stated against their
-fitted constants and a different dispersion correlation would silently change what
-"reproduce their fit" means. Where their choice looks questionable it is implemented
+**These functions are the reference implementation's, not a textbook's**: a port of
+the transport closures in Penn State's MATLAB reactor model. Where a choice existed,
+the reference's is taken, because the comparison is against its fitted constants and a
+different dispersion correlation would silently change what "reproduce their fit" means. Where their choice looks questionable it is implemented
 and flagged in the docstring rather than quietly improved -- see `axial_dispersion`.
 
 Everything here is plain numpy on scalars and arrays. No JAX, no state: the axial
@@ -21,7 +21,7 @@ from __future__ import annotations
 import numpy as np
 
 #: Fuller-Schettler-Giddings atomic/molecular diffusion volumes, cm^3/mol.
-#: Values as they appear in PSU's `odefun5step.m`; the He and Ar entries are the
+#: Values as they appear in Penn State's `odefun5step.m`; the He and Ar entries are the
 #: monatomic-gas table values, the rest are molecular sums.
 DIFFUSION_VOLUME = {
     "He": 2.88,
@@ -58,7 +58,7 @@ def binary_diffusivity(a: str, b: str, temperature_K: float,
     """Fuller-Schettler-Giddings binary diffusivity, m^2/s.
 
     The cgs form (D in cm^2/s, P in atm) with a 1e-4 conversion at the end, which is
-    how the correlation is published and how PSU coded it. Writing it in SI directly
+    how the correlation is published and how the reference codes it. Writing it in SI directly
     would fold the 1e-3 and the 1e-4 into one opaque prefactor.
     """
     for name in (a, b):
@@ -122,9 +122,9 @@ def axial_dispersion(molecular: np.ndarray, superficial_velocity: float,
 
     **Note what this is not.** The mechanical term is conventionally written with the
     *interstitial* velocity, ``d_p u_i / 2 = d_p u_s / (2 eps)``, which is what this
-    reduces to; PSU write it as ``2 * 0.5 * (d_p/2) * u_s / eps`` and the two agree.
-    On the B29 bed the mechanical term is ~6% of the total -- 90 um particles, an
-    85% void bed and a helium carrier make this dispersion almost entirely molecular
+    reduces to; the reference writes it as ``2 * 0.5 * (d_p/2) * u_s / eps`` and the two agree.
+    On a dilute bed of fine particles in a helium carrier the mechanical term is a
+    small fraction of the total -- such a bed's dispersion is almost entirely molecular
     -- so the correlation choice is nearly inert here and would not be on a denser,
     heavier-carrier bed.
     """
@@ -134,29 +134,14 @@ def axial_dispersion(molecular: np.ndarray, superficial_velocity: float,
     return (0.45 + 0.55 * void_fraction) * np.asarray(molecular) + mechanical
 
 
-def harmonic_mean_particle_diameter(diameters, volumes) -> float:
-    """Volume-weighted harmonic mean particle diameter, m.
-
-    The bed is a physical mixture -- 2.2 mg of catalyst dispersed in 44 mg of
-    aluminium wool -- and the dispersion correlation takes one d_p. Harmonic weighting
-    by volume is the specific-surface-preserving average, which is the right one for
-    a term that scales with interfacial transport.
-    """
-    d = np.asarray(diameters, dtype=float)
-    v = np.asarray(volumes, dtype=float)
-    if d.shape != v.shape:
-        raise ValueError(f"diameters {d.shape} and volumes {v.shape} differ in shape")
-    return float(v.sum() / (v / d).sum())
-
-
 def bed_void_fraction(catalyst_mass_kg: float, catalyst_density: float,
                       diluent_mass_kg: float, diluent_density: float,
                       bed_volume_m3: float) -> float:
     """Void fraction as one minus the solid volume fractions.
 
-    Computed, not assumed. PSU's driver carries a commented-out literal 0.5716 above
-    this calculation -- a value from a different, undiluted bed -- and the computed
-    number for B29 is 0.853. Taking the literal would put the gas holdup out by 50%
+    Computed, not assumed. A literal void fraction carried over from a different,
+    undiluted bed can differ from the computed number for a diluted one by tens of
+    percent. Taking the literal would put the gas holdup out by as much
     and the residence time with it, which is the kind of error that looks like a
     kinetic result.
     """
@@ -169,26 +154,3 @@ def bed_void_fraction(catalyst_mass_kg: float, catalyst_density: float,
             f"{solid:.4f} of the stated bed volume {bed_volume_m3:.4g} m^3"
         )
     return void
-
-
-def dilution_velocity(superficial_velocity_feed: float, total_concentration: float,
-                      feed_fractions: dict, local_concentrations: dict,
-                      injector_fraction: float, injector_species: str) -> np.ndarray:
-    """Superficial velocity corrected for the injector pulse, m/s.
-
-    The pulsed stream is 50% CO / 5% Ar in He entering a 20% O2/He carrier, so
-    switching the valve changes the *total* molar flow, not just the CO fraction.
-    The correction is the ratio of inert (helium) mole fraction at the feed to inert
-    mole fraction locally -- helium is conserved, so it fixes the velocity.
-
-    `injector_species` and `injector_fraction` divide out the co-fed tracer: the
-    injector delivers CO and Ar together at a fixed ratio, so ``C_CO / f_CO`` is the
-    whole injected stream, not just its CO part.
-    """
-    inert_feed = 1.0
-    for name, value in feed_fractions.items():
-        inert_feed -= value / injector_fraction if name == injector_species else value
-    inert_local = total_concentration
-    for name, value in local_concentrations.items():
-        inert_local -= value / injector_fraction if name == injector_species else value
-    return superficial_velocity_feed * total_concentration * inert_feed / inert_local

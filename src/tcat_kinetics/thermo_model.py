@@ -1,6 +1,6 @@
 """The thermodynamically-consistent JOINT parameterisation of a mechanism: Arrhenius or TST forwards, every reverse from detailed balance on fitted adsorption thermochemistry. A MODEL, so it lives with the mechanism compiler; both the fitter and the designer consume it.
 
-Split out of tcat_coox/campaign.py on 2026-09-08; that module's docstring is kept below for the record.
+Split out of a campaign module on 2026-09-08; that module's docstring is kept below for the record.
 
 ---
 
@@ -35,24 +35,23 @@ in T the next run goes matters more than its waveform -- a question the
 per-temperature scheme could not even pose, since it had no model of a rate
 constant at an unvisited temperature.
 
-STATUS: prototype, in-process. Fits here do not mint store artifacts; promoting
-this parameterisation into a `tcat-fit` model-spec variant (free_parameters in
-(log10A, Ea, dH, dS) with physical bounds) is a specification change on the
-September meeting agenda, deliberately cheap because mechanisms are data.
+A specification selects this parameterisation through its `thermodynamics` block;
+`tcat-fit` then fits it across temperature and mints the result like any other fit,
+and `tcat-design` and `tcat-reduce` build the same model from the same specification.
+This module is the model; it mints nothing.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
-import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
 from . import integrate as _int
-from . import thermo, waveform
-from .data import LOG10_SCALE_BOUNDS
+from . import thermo
+from .scale import LOG10_SCALE_BOUNDS
 
 
 LN10 = float(np.log(10.0))
@@ -74,7 +73,7 @@ DEFAULT_BOUNDS = {
 #: report to decide "is this a joint posterior?" tests membership here rather
 #: than equality with one name: the report writers used to stamp the DEFAULT
 #: name whatever the spec said, which labelled every TST fit as Arrhenius in
-#: its own artifact (found 2026-09-07 auditing notebook 3).
+#: its own artifact (found 2026-09-07 in an audit).
 JOINT_PARAMETERISATIONS = ("arrhenius-detailed-balance", "tst-detailed-balance")
 
 #: Bounds for the TST parameterisation's activation parameters.
@@ -82,7 +81,7 @@ JOINT_PARAMETERISATIONS = ("arrhenius-detailed-balance", "tst-detailed-balance")
 #: These are the point of that parameterisation and they should be argued about
 #: rather than inherited. The reparameterisation on its own does NOT decorrelate
 #: the (intercept, slope) pair -- dS# and dH# are still the intercept and slope
-#: of log k against 1/T, so over this campaign's 34 K span that block stays
+#: of log k against 1/T, so over a campaign's narrow temperature span that block stays
 #: nearly singular and the barriers stay weakly determined. What it buys is that
 #: the prior becomes STATABLE: a box on dS# is a physical claim, where a box on
 #: log10A was 14 decades of nothing.
@@ -449,6 +448,14 @@ def build_from_spec(mech, runs, *, solver=None) -> JointThermoModel:
         bounds = declared.get(name)
         if bounds:
             lower[j], upper[j] = float(bounds[0]), float(bounds[1])
+    # The scale's box follows the per-temperature rule (`data.scale_box`): centred
+    # on the records' physical value where every record states one, unless the
+    # specification declares its own.
+    from .data import campaign_physical_scale, scale_box
+
+    if "log10_scale" in model.names and not declared.get("log10_scale"):
+        j = list(model.names).index("log10_scale")
+        lower[j], upper[j] = scale_box(campaign_physical_scale(runs))
     return dataclasses.replace(model, lower=lower, upper=upper, solver=solver)
 
 
@@ -473,7 +480,7 @@ def build(mech, runs, gas_parents, *,
     # `log10_constants` computes from the fitted (dH_ads, dS_ads), so the step
     # drops its (prefactor, barrier) pair and writes log10 K into its K slot
     # (2026-09-28; the slot bookkeeping is index LISTS, never a sentinel that
-    # `.at[].set` would wrap, fragile 45). A kinetic step must still be
+    # `.at[].set` would wrap). A kinetic step must still be
     # reversible with a slot -- detailed balance needs somewhere to put its
     # reverse -- unless it is a lumped step, whose reverse is inside its
     # denominator.
@@ -800,9 +807,9 @@ def landscape_frame(inner, entries) -> dict:
     # ones. A child coordinate that IS an original parameter then carries that
     # parameter's bound exactly, where its transition-state pair would carry only
     # the interval hull of a sum of bounded terms -- a box LOOSER than the set the
-    # parent admits. Measured before this: the CO2* child reached dS#_k3 = +21.7
-    # J/(mol K) and dH#_k4 = -10.2 kJ/mol, both quantities the limit never moves,
-    # both outside the transition-state bounds (dS# <= 0, dH# >= 0).
+    # parent admits. Measured before this: a child reached a positive activation
+    # entropy and a negative activation enthalpy, both quantities the limit never
+    # moves, both outside the transition-state bounds (dS# <= 0, dH# >= 0).
     dual = np.linalg.inv(np.hstack([select, removed]))[:len(keep)]
     inner_rows = np.linalg.inv(psi_matrix)
     for s_pos in range(len(kinetic)):

@@ -10,11 +10,10 @@ thermochemistry implicitly. Concretely: the unconstrained reversible steps form
 a linear system whose unknowns are the adsorbate formation free energies; the
 fitted K's determine them; the constrained step's dG then follows by state
 functions. The adsorbate enthalpies and entropies are therefore FITTED, not
-looked up -- `adsorbate_free_energies` solves them back out per run, and
-`adsorbate_thermochemistry` regresses dH and dS across a campaign's
-temperatures. An independently measured adsorption enthalpy then becomes a
-CHECK on the fit (the M9 "correlating with an independently measured catalyst
-property"), not a prerequisite for running it.
+looked up -- `closure_map` carries the linear map from the fitted constants to
+them, and a specification with a thermodynamics block fits dH and dS directly
+across temperature (`thermo_model`). An independently measured adsorption
+enthalpy then becomes a CHECK on the fit, not a prerequisite for running it.
 
 TWO GAS-PHASE SOURCES, NOT ONE. A reference network or compilation gives
 formation enthalpies at a reference temperature; it does not give absolute
@@ -61,7 +60,7 @@ SOURCE_TAG = "gas-thermo-codata-shomate-2026-08-25"
 #: Standard pressure for K_p (Pa). CODATA/NIST tabulate at 1 bar.
 STANDARD_PRESSURE_PA = 1.0e5
 
-#: Default reactor pressure (Pa): the PSU PRBS reactor runs at ambient.
+#: Default reactor pressure (Pa): the PRBS reactor this was written for runs at ambient.
 AMBIENT_PRESSURE_PA = 101325.0
 
 T_REF = 298.15
@@ -130,8 +129,8 @@ MOLAR_MASS = {"CO": 28.0101, "O2": 31.9988, "CO2": 44.0095, "Ar": 39.948,
 #: measures it: the manifest gives a site density per unit MASS, and converting
 #: that to a density per unit AREA needs a specific surface area this campaign
 #: never reported. 1e-19 m^2 is ~10 A^2, the conventional single-site area, and
-#: it is what puts the collision-limited ceiling at the 10^8.1-8.4 this project
-#: already published. A specification may override it; the value it used is
+#: it is what puts the collision-limited ceiling near 10^8 on the tree's own
+#: rate basis. A specification may override it; the value it used is
 #: part of what its fit means, so it is recorded in the spec rather than here.
 SITE_AREA_M2 = 1.0e-19
 
@@ -176,7 +175,7 @@ def _coefficients(species: str, temperature_K: float) -> dict:
 
     Shomate coefficients are fitted per interval and extrapolation past an
     interval boundary is silent and wrong -- the polynomial keeps returning
-    plausible numbers. The CO-oxidation campaign (459-514 K) sits comfortably
+    plausible numbers. CO-oxidation temperatures sit comfortably
     inside every range here; propane ODH temperatures may not, which is exactly
     when this refusal earns its keep.
     """
@@ -563,88 +562,6 @@ def derived_constants_report(mech, result, *,
     return out
 
 
-def adsorbate_free_energies(mech, result, *,
-                            pressure_Pa: float = AMBIENT_PRESSURE_PA) -> list[dict]:
-    """The adsorbate formation free energies one fit implies, with intervals.
-
-    G_ads is relative to the gas-phase species and a bare site at the run
-    temperature, on the tables' 1 bar standard state -- i.e. the adsorption
-    free energy ladder the fitted equilibrium constants carry implicitly, made
-    explicit and anchored to the gas thermochemistry. These are FITTED
-    quantities wearing thermodynamic units; comparing one against an
-    independently measured adsorption enthalpy is a check on the mechanism.
-    """
-    cmap = closure_map(mech, result.temperature_K, pressure_Pa=pressure_Pa)
-    if cmap is None:
-        raise ValueError(
-            f"{mech.spec_id} has no thermodynamic_closure step; without the gas "
-            "anchor the fitted K's determine only free-energy DIFFERENCES."
-        )
-    RT_LN10 = mech.gas_constant * result.temperature_K * LN10
-    x = np.asarray(result.log10_k, dtype=float)
-    cov = np.asarray(result.covariance, dtype=float)[:mech.n_constants,
-                                                     :mech.n_constants]
-    out = []
-    for name, t_row, g0 in zip(mech.adsorbates, cmap.adsorbate_transform,
-                               cmap.adsorbate_offsets):
-        value = float(g0 + RT_LN10 * (t_row @ x))
-        var = float((RT_LN10**2) * (t_row @ cov @ t_row))
-        out.append({
-            "adsorbate": name,
-            "G_formation_J_per_mol": value,
-            "stderr_J_per_mol": float(np.sqrt(max(var, 0.0))),
-            "temperature_K": result.temperature_K,
-        })
-    return out
-
-
-def adsorbate_thermochemistry(mech, results, *,
-                              pressure_Pa: float = AMBIENT_PRESSURE_PA) -> list[dict]:
-    """Fitted dH_ads and dS_ads per adsorbate, from a campaign's temperatures.
-
-    G(T) = dH - T*dS: a weighted linear regression of the per-run adsorbate
-    free energies against temperature. This is the deliverable the closure
-    workstream promised -- the adsorbate enthalpies and entropies are fitted
-    from the kinetics, anchored to gas-phase tables, and arrive with intervals.
-    Fewer than three temperatures with finite uncertainty returns nothing for
-    that adsorbate rather than a two-point line wearing a regression's clothes.
-    """
-    per_run = [adsorbate_free_energies(mech, r, pressure_Pa=pressure_Pa)
-               for r in results]
-    out = []
-    for j, name in enumerate(mech.adsorbates):
-        rows = [(res.temperature_K, run[j]["G_formation_J_per_mol"],
-                 run[j]["stderr_J_per_mol"])
-                for res, run in zip(results, per_run)
-                if np.isfinite(run[j]["stderr_J_per_mol"])
-                and run[j]["stderr_J_per_mol"] > 0]
-        if len(rows) < 3:
-            continue
-        T = np.array([r[0] for r in rows])
-        g = np.array([r[1] for r in rows])
-        w = 1.0 / np.array([r[2] for r in rows]) ** 2
-        W = w.sum()
-        t_bar, g_bar = (w * T).sum() / W, (w * g).sum() / W
-        sxx = (w * (T - t_bar) ** 2).sum()
-        if sxx <= 0:
-            continue
-        slope = (w * (T - t_bar) * (g - g_bar)).sum() / sxx
-        intercept = g_bar - slope * t_bar
-        dof = max(len(rows) - 2, 1)
-        chi2 = float((w * (g - (intercept + slope * T)) ** 2).sum()) / dof
-        slope_se = np.sqrt(chi2 / sxx)
-        intercept_se = np.sqrt(chi2 * (1.0 / W + t_bar**2 / sxx))
-        out.append({
-            "adsorbate": name,
-            "dH_kJ_per_mol": intercept / 1000.0,
-            "dH_stderr_kJ_per_mol": intercept_se / 1000.0,
-            "dS_J_per_mol_K": -slope,
-            "dS_stderr_J_per_mol_K": slope_se,
-            "n_temperatures": len(rows),
-        })
-    return out
-
-
 # ----------------------------------------------------------------------------
 # Extending a free constants vector by the closure. Moved here from the axial
 # fitter on 2026-09-08: it is thermodynamics (which basis's closure applies, and
@@ -672,8 +589,8 @@ def _pp_closure_extend(mech, temperature_K: float, pressure_Pa: float):
     free constants are converted mf<->pp around the existing map: k_mf = k_pp * P
     for every constant whose rate multiplies a gas activity, unchanged otherwise.
     The conversion of each DERIVED constant is applied the same way on the way
-    out. Verified against the reference's own saved Kr and closed k_-4 at 186 C
-    (0.01%) before anything fits with it.
+    out. Verified against the reference model's own saved equilibrium constant and
+    closed reverse constant before anything fits with it.
     """
     import copy
 

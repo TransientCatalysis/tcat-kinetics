@@ -3,8 +3,8 @@
 The load-bearing test here is `test_the_reference_trajectory_is_reproduced`. Every
 other implementation in this repository is checked against a property, an analytic
 limit, or another piece of our own code; this one is checked against an independent
-implementation, written by other people, in another language, for the paper the M3
-milestone is stated against. That is the only check that can catch a shared
+implementation, written by other people, in another language (Penn State's MATLAB
+reactor model, of which `axial.py` is a port). That is the only check that can catch a shared
 misunderstanding rather than a coding slip -- which is exactly the failure mode a
 reactor model is prone to, because a wrong reactor still produces a smooth curve that
 fits.
@@ -13,6 +13,7 @@ fits.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -26,15 +27,20 @@ from tcat_kinetics import inlet as inl
 from tcat_kinetics import mechanism as mech_mod
 from tcat_kinetics import transport as tr
 
-FIXTURE = Path(__file__).parent / "fixtures" / "psu_b29_t186.npz"
-SPECS = Path(__file__).resolve().parents[2] / "tcat-data-standard" / "examples"
+#: The reference trajectory is another group's unpublished result, so it is not in this
+#: repository. Whoever holds it points TCAT_AXIAL_REFERENCE at the file; without it these
+#: tests are skipped BY NAME below, never passed.
+FIXTURE = Path(os.environ.get("TCAT_AXIAL_REFERENCE")
+               or Path(__file__).parent / "fixtures" / "axial_reference.npz")
+from _examples import SPECS
 
 pytestmark = pytest.mark.skipif(
     not FIXTURE.exists(),
-    reason=f"PSU reference fixture not built; run scripts/make_psu_reference.py",
+    reason="the external axial reference trajectory is not distributed with this repository; "
+           "set TCAT_AXIAL_REFERENCE to its path to run these tests",
 )
 
-#: Which saved field is which species' outlet. PSU's names are not obvious: `CO2f`
+#: Which saved field is which species' outlet. The reference's names are not obvious: `CO2f`
 #: is molecular OXYGEN (C-O2-f), `CCO2f` is carbon dioxide (C-CO2-f).
 FIELD = {"CO": "CCOf", "O2": "CO2f", "CO2": "CCO2f"}
 
@@ -54,9 +60,9 @@ def bed(ref):
 
 @pytest.fixture(scope="module")
 def psu_mechanism():
-    """PSU's five-step network, on their activity basis.
+    """The reference model's five-step network, on its activity basis.
 
-    The shipped spec declares mole fractions; PSU's rate expressions carry `R T C`,
+    The shipped spec declares mole fractions; the reference's rate expressions carry `R T C`,
     i.e. partial pressure in pascals. Same mechanism, different units on the gas
     activity -- and therefore different units on every adsorption rate constant, so
     the basis has to match before any constant can be compared with theirs.
@@ -66,6 +72,20 @@ def psu_mechanism():
     )
     document["mechanism"]["activity_basis"] = "partial_pressure"
     return mech_mod.from_document(document)
+
+
+def _dispersion(ref, bed):
+    """The axial dispersion coefficient of the reference's own bed and feed, computed
+    from its geometry and gas properties -- so no test carries a number of that bed."""
+    s = lambda k: float(ref[k])
+    names = ["CO", "O2", "CO2", "He", "Ar"]
+    binary = tr.binary_diffusivity_matrix(names, s("T"), s("P"))
+    y = np.array([s("yCO"), s("yO2"), s("yCO2"), 0.0, s("yAr")])
+    y[3] = 1.0 - y.sum()
+    molecular = tr.wilke_mixture_diffusivity(y, binary)[4]
+    us0 = s("QT") / bed.area_m2
+    return float(tr.axial_dispersion(molecular, us0, bed.particle_diameter_m,
+                                     bed.void_fraction))
 
 
 def _operators(ref, bed, mech, grid, dt):
@@ -78,7 +98,7 @@ def _operators(ref, bed, mech, grid, dt):
 
 
 def _replay(ref, bed, mech, n_nodes, dt, velocity="psu-variable", tend=None):
-    grid = ax.AxialGrid(n_nodes=n_nodes)
+    grid = ax.AxialGrid(n_nodes=n_nodes, outlet="psu")
     t_ref = ref["tR"]
     grid_t = np.arange(0.0, (tend if tend else t_ref[-1]) + dt, dt)
     columns = [np.interp(grid_t, t_ref, ref[name])
@@ -93,7 +113,7 @@ def _replay(ref, bed, mech, n_nodes, dt, velocity="psu-variable", tend=None):
 
 
 def _outlet_error(ref, grid_t, gas):
-    """Per-species RMSE at the outlet, as a fraction of PSU's own range."""
+    """Per-species RMSE at the outlet, as a fraction of the reference's own range."""
     out = {}
     for column, species in enumerate(("CO", "O2", "CO2")):
         stamps = ref["tsample" + species]
@@ -110,11 +130,11 @@ def _outlet_error(ref, grid_t, gas):
 
 @pytest.mark.slow
 def test_the_reference_trajectory_is_reproduced(ref, bed, psu_mechanism):
-    """Every outlet channel within 1% of PSU's own range, at their fitted constants.
+    """Every outlet channel within 1% of the reference's own range, at its fitted constants.
 
     1% rather than something tighter because two differences remain by choice: the
-    dispersion coefficient is evaluated once at the feed composition where PSU
-    recompute it per node per step, and the expansion correction is explicit where
+    dispersion coefficient is evaluated once at the feed composition where the reference
+    recomputes it per node per step, and the expansion correction is explicit where
     theirs is inside the implicit solve. Both are named in `axial.py`. Tightening the
     tolerance would mean removing them, not tuning.
     """
@@ -129,7 +149,7 @@ def test_the_reference_trajectory_is_reproduced(ref, bed, psu_mechanism):
 def test_freezing_the_velocity_costs_the_oxygen_channel(ref, bed, psu_mechanism):
     """The expansion correction is not a refinement; it is most of the O2 response.
 
-    Opening the injector raises the total flow by about 7%, which dilutes the
+    Opening the injector raises the total flow by several percent, which dilutes the
     carrier. Oxygen IS the carrier's cargo, so its whole pulse-synchronous structure
     is that dilution -- freezing the velocity does not blur it, it removes it. CO and
     CO2 barely notice, which is why this is easy to miss on a CO2-only fit.
@@ -148,7 +168,7 @@ def test_an_unstable_courant_number_is_refused_not_integrated(ref, bed, psu_mech
     `fit_run` catches a non-finite cost per start and moves on, so an unstable
     discretisation would degrade a fit silently rather than stopping it.
     """
-    grid = ax.AxialGrid(n_nodes=101)
+    grid = ax.AxialGrid(n_nodes=101, outlet="psu")
     ops = _operators(ref, bed, psu_mechanism, grid, 1e-3)
     with pytest.raises(ValueError, match="Courant"):
         ax.compile_axial_integrator(psu_mechanism, bed, grid, ops)
@@ -160,7 +180,7 @@ def test_the_courant_error_says_to_coarsen_the_grid(ref, bed, psu_mechanism):
     The message has to say so, because the instinct on an unstable PDE is to add
     nodes, and that makes this worse.
     """
-    grid = ax.AxialGrid(n_nodes=101)
+    grid = ax.AxialGrid(n_nodes=101, outlet="psu")
     ops = _operators(ref, bed, psu_mechanism, grid, 1e-3)
     with pytest.raises(ValueError) as caught:
         ax.compile_axial_integrator(psu_mechanism, bed, grid, ops)
@@ -179,14 +199,7 @@ def test_the_tracer_channel_is_reproduced_with_no_fitted_parameters(ref, bed):
     everything built on top.
     """
     s = lambda k: float(ref[k])
-    names = ["CO", "O2", "CO2", "He", "Ar"]
-    binary = tr.binary_diffusivity_matrix(names, s("T"), s("P"))
-    y = np.array([s("yCO"), s("yO2"), s("yCO2"), 0.0, s("yAr")])
-    y[3] = 1.0 - y.sum()
-    molecular = tr.wilke_mixture_diffusivity(y, binary)[4]
-    us0 = s("QT") / bed.area_m2
-    dispersion = float(tr.axial_dispersion(molecular, us0, bed.particle_diameter_m,
-                                           bed.void_fraction))
+    dispersion = _dispersion(ref, bed)
 
     stamps = np.concatenate([[0.0], ref["timeAr"] + s("steady")])
     measured = np.concatenate([[ref["CoutAr"][0]], ref["CoutAr"]])
@@ -194,7 +207,7 @@ def test_the_tracer_channel_is_reproduced_with_no_fitted_parameters(ref, bed):
     grid_t = np.arange(0.0, stamps[-1] + dt, dt)
     feed = np.clip(inl.tracer_shift(stamps, measured, grid_t,
                                     residence_time_s=s("tao")), 0.0, None)
-    out = ax.simulate_tracer(bed, ax.AxialGrid(n_nodes=21), feed, dt,
+    out = ax.simulate_tracer(bed, ax.AxialGrid(n_nodes=21, outlet="psu"), feed, dt,
                              dispersion=dispersion, total_flow_m3_s=s("QT"))
     predicted = np.interp(ref["timeAr"] + s("steady"), grid_t, out)
     span = ref["CoutAr"].max() - ref["CoutAr"].min()
@@ -202,18 +215,19 @@ def test_the_tracer_channel_is_reproduced_with_no_fitted_parameters(ref, bed):
     assert rmse / span < 0.01, rmse / span
 
 
-def test_a_step_input_eventually_fills_the_bed_to_the_inlet_value(bed):
+def test_a_step_input_eventually_fills_the_bed_to_the_inlet_value(ref, bed):
     """Conservation, in the only form that needs no reference: with no reaction and a
     held inlet, the outlet must reach the inlet exactly. Any imbalance in the
     discretisation shows up as a plateau that is not 1."""
     dt = 2e-3
     feed = np.ones(int(3.0 / dt))
     out = ax.simulate_tracer(bed, ax.AxialGrid(n_nodes=21, outlet="convective"),
-                             feed, dt, dispersion=9.16e-5, total_flow_m3_s=1.79211e-6)
+                             feed, dt, dispersion=_dispersion(ref, bed),
+                             total_flow_m3_s=float(ref["QT"]))
     assert abs(out[-1] - 1.0) < 1e-6, out[-1]
 
 
-def test_less_dispersion_delays_the_breakthrough(bed):
+def test_less_dispersion_delays_the_breakthrough(ref, bed):
     """The dispersion coefficient must act like dispersion.
 
     A sign error or a factor on D_L still produces a smooth breakthrough curve, so
@@ -224,15 +238,15 @@ def test_less_dispersion_delays_the_breakthrough(bed):
     feed = np.ones(int(1.0 / dt))
     grid = ax.AxialGrid(n_nodes=41, outlet="convective")
     weak = ax.simulate_tracer(bed, grid, feed, dt, dispersion=1e-6,
-                              total_flow_m3_s=1.79211e-6)
+                              total_flow_m3_s=float(ref["QT"]))
     strong = ax.simulate_tracer(bed, grid, feed, dt, dispersion=1e-3,
-                                total_flow_m3_s=1.79211e-6)
+                                total_flow_m3_s=float(ref["QT"]))
     arrival = lambda y: int(np.argmax(y > 0.5))
     assert arrival(weak) > arrival(strong)
 
 
 def test_the_reference_outlet_closure_costs_only_a_transient(ref, bed):
-    """PSU drop the convective term in the last cell, leaving it no outflow.
+    """The reference drops the convective term in the last cell, leaving it no outflow.
 
     Reproducing their constants means reproducing their discretisation, so `psu` is
     the default -- but the defect should be measured rather than inherited silently.
@@ -244,10 +258,11 @@ def test_the_reference_outlet_closure_costs_only_a_transient(ref, bed):
 
     That matters because the fit is scored on a transient, so "vanishes at steady
     state" is not by itself reassuring. The size is what settles it, and it depends
-    strongly on how sharp the front is: on a step input it is ~1.3% of amplitude at
-    21 nodes, but on the real measured inlet -- already smeared by the bed and
-    band-limited by a 284 ms scan cycle -- it is ~0.15%, falling to ~0.003% by 81
-    nodes. At the operating resolution, matching PSU here costs nothing measurable.
+    strongly on how sharp the front is: on a step input it is of order a percent of
+    amplitude at 21 nodes, but on a real measured inlet -- already smeared by the bed
+    and band-limited by the instrument's scan cycle -- it is roughly ten times smaller,
+    and falls further with more nodes. At the operating resolution, matching the
+    reference here costs nothing measurable.
     """
     dt = 1e-3
     step = np.ones(int(1.0 / dt))
@@ -259,12 +274,14 @@ def test_the_reference_outlet_closure_costs_only_a_transient(ref, bed):
     real = np.clip(inl.tracer_shift(stamps, measured, grid_t,
                                     residence_time_s=s("tao")), 0.0, None)
 
+    dispersion = _dispersion(ref, bed)
+
     def gap(n_nodes, feed):
         out = []
         for closure in ("psu", "convective"):
             out.append(ax.simulate_tracer(
                 bed, ax.AxialGrid(n_nodes=n_nodes, outlet=closure), feed, dt,
-                dispersion=9.16e-5, total_flow_m3_s=s("QT")))
+                dispersion=dispersion, total_flow_m3_s=s("QT")))
         return out[0], out[1], float(np.abs(out[0] - out[1]).max())
 
     sharp, smooth = [], []
@@ -309,7 +326,7 @@ def test_the_site_balance_holds_at_every_node_and_every_time(ref, bed, psu_mecha
 def test_the_conditioning_period_leaves_the_bed_uniform(ref, bed, psu_mechanism):
     """Before the first pulse the inlet is constant, so the bed must be flat.
 
-    The reference prepends 60 s of pure O2/He so the surface reaches a defined state
+    The reference prepends a period of pure O2/He so the surface reaches a defined state
     rather than being fitted from an arbitrary one. A gradient during that window
     would mean the conditioning had not converged, and every constant afterwards
     would be reading a start-up transient.
@@ -328,8 +345,8 @@ def test_coverage_is_strongly_non_uniform_once_the_pulses_start(ref, bed,
 
     A differential model asserts one coverage for the entire bed. If the axial model
     agreed, it would be an expensive way to reach the same answer -- so the size of
-    the gradient is the thing to measure, and it is not a correction: CO* spans about
-    0.4 of a monolayer between inlet and outlet at the peak of a pulse. The inlet
+    the gradient is the thing to measure, and it is not a correction: CO* spans a large
+    fraction of a monolayer between inlet and outlet at the peak of a pulse. The inlet
     saturates with CO while the outlet is still oxygen-covered, and since every rate
     is nonlinear in coverage, a single lumped value cannot stand for both.
 
@@ -352,7 +369,7 @@ def test_the_trajectory_is_differentiable_and_matches_a_finite_difference(
     the trajectory; if the split or the cached propagator ever broke that, every one
     of them would degrade quietly rather than fail.
     """
-    grid = ax.AxialGrid(n_nodes=11)
+    grid = ax.AxialGrid(n_nodes=11, outlet="psu")
     dt = 4e-3
     t_ref = ref["tR"]
     grid_t = np.arange(0.0, 8.0 + dt, dt)
