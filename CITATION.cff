@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
-title: "tcat-kinetics: mechanisms, integrators (gradientless, axially dispersed bed, error-controlled), transport, inlet reconstruction, thermochemistry. Mints nothing"
+title: "tcat-kinetics: shared kinetics numerics for the TransientCatalysis tools"
 abstract: >-
   Shared numerics for the TransientCatalysis tool spokes. A library: it computes and mints no artifacts; every tool that imports it declares it, so its source digest folds into that tool's identity.
 type: software
