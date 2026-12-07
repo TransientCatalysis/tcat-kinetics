@@ -471,6 +471,12 @@ def build(mech, runs, gas_parents, *,
     built on the fully-reversible specification rather than the irreversible
     one.
     """
+    from .mechanism import require_single_site
+
+    # The adsorbate and transition-state energies are referenced to ONE bare
+    # site, and a TST prefactor per site area to one site density; neither has
+    # been stated for several site types.
+    require_single_site(mech, "the joint thermodynamic model (thermo_model.build)")
     if mech.quasi_steady:
         return _build_quasi_steady(mech, runs, gas_parents, parameterisation=parameterisation,
                                    pressure_Pa=pressure_Pa, site_area_m2=site_area_m2,

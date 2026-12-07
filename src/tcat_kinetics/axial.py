@@ -418,6 +418,11 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
             f"rate_basis {rate_basis!r} is not implemented; this spoke implements "
             f"{list(RATE_BASES)}"
         )
+    from .mechanism import require_single_site
+
+    # The node-local solve projects onto ONE simplex (`_make_step`'s default),
+    # and the bed has no multi-site golden: refused until both exist.
+    require_single_site(mech, "the axial bed (compile_axial_integrator)")
     dtheta_dt, rates = compile_rhs(mech)
 
     # The expansion correction is advective and EXPLICIT, so it carries a Courant

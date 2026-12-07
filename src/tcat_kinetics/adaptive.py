@@ -86,6 +86,11 @@ def mol_rhs(mech, bed: Bed, grid: AxialGrid, operators: dict, *,
         raise ValueError(f"velocity mode {velocity!r} not in {list(VELOCITY_MODES)}")
     if rate_basis not in RATE_BASES:
         raise ValueError(f"rate_basis {rate_basis!r} not in {list(RATE_BASES)}")
+    from .mechanism import require_single_site
+
+    # Refused with the axial bed it shares a discretisation with, until the
+    # bed carries several site types and a golden for them.
+    require_single_site(mech, "the error-controlled bed (adaptive.mol_rhs)")
     dtheta_dt, rates = compile_rhs(mech)
     n_gas, n_ads, n_node = len(mech.gas), len(mech.adsorbates), grid.n_nodes
     n_unk = n_node - 1
