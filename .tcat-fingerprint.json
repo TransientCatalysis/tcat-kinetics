@@ -3,8 +3,8 @@
   "format": 2,
   "packages": {
     "tcat_kinetics": {
-      "version": "0.2.0",
-      "digest": "25079b0bcecd074c9b84e89ee7855975065f392d1af5cfa3fb69a189c7840551",
+      "version": "0.3.0",
+      "digest": "122403769aa0e7d520c3c62e46f4fc9ef535238d40d55b3a845d915339031488",
       "files": 12
     }
   }
