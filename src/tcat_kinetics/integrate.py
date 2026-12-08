@@ -94,6 +94,10 @@ def compile_rhs(mech):
     library (the bed, the error-controlled solver, the gas twin) starts from this
     function, which makes this the one refusal that covers them all. The
     gradientless path handles such mechanisms through `compile_dae_rhs`.
+
+    A mechanism on SEVERAL site types (`mechanism.site_pairs`) is computed here
+    too, by `_compile_multisite_part`: coverages per own site type, rates per
+    total site. The beds refuse it themselves (`mechanism.require_single_site`).
     """
     from .mechanism import require_kinetic_steps, require_mass_action_rates
 
@@ -156,6 +160,11 @@ def _compile_kinetic_part(mech, kinetic):
     # coverages, it is as ordinary as mass action for the implicit step, and
     # a mechanism without one computes exactly what it always did.
 
+    # Several site types: a separate body, so a one-site mechanism never
+    # traces a single different operation (the goldens hold that).
+    if mech.multisite is not None:
+        return _compile_multisite_part(mech, kinetic)
+
     def rates(theta, y, k):
         """Rate of progress of each step.
 
@@ -206,6 +215,101 @@ def _compile_kinetic_part(mech, kinetic):
     return dtheta_dt, rates
 
 
+def _site_groups(mech):
+    """Adsorbate indices on each site type, in `multisite['sites']` order."""
+    site = np.asarray(mech.multisite["adsorbate_site"], dtype=int)
+    return [np.flatnonzero(site == w) for w in range(len(mech.multisite["sites"]))]
+
+
+def _compile_multisite_part(mech, kinetic):
+    """`_compile_kinetic_part` for several site types (`mechanism._parse_multisite`).
+
+    ``theta`` holds each adsorbate's coverage as a fraction of its OWN site
+    type; each type's vacancy is 1 minus its own coverages. A rate is per
+    TOTAL site: ``weight * k * prod(activity) * prod(theta)``, the weight being
+    f_a for a step on one site of type a and c_ab for a step on the ordered
+    pair (a, b), the same in both directions. ``dtheta_dt`` divides each
+    adsorbate's stoichiometric sum by its own type's site fraction. Mass
+    action only (`_parse_multisite` refuses a rate_law, an equilibrated step
+    and a quasi-steady species on several site types).
+    """
+    n_ads = len(mech.adsorbates)
+    n_slots = mech.n_slots
+    gas_index = {name: i for i, name in enumerate(mech.gas)}
+    groups = _site_groups(mech)
+    fractions = np.asarray(mech.multisite["fractions"], dtype=float)
+    # numpy, never jnp, for the same reason as the production coefficients:
+    # a jnp constant built inside a trace would be closed over as a tracer.
+    inv_fraction = 1.0 / fractions[np.asarray(mech.multisite["adsorbate_site"], dtype=int)]
+
+    def vacancies(theta):
+        return [1.0 - jnp.sum(theta[g]) if len(g) else jnp.asarray(1.0) for g in groups]
+
+    def rates(theta, y, k):
+        """Rate of progress of each step, per total site."""
+        require_slot_count(k, n_slots, "the multi-site mass-action rate body")
+        vac = vacancies(theta)
+        out = []
+        for step in kinetic:
+            weight = step["site_weight"]
+            fwd = weight * k[step["forward_index"]]
+            for idx, stoich in step["reactants"].items():
+                fwd = fwd * theta[idx] ** stoich
+            for where, n in step["vacancies_left"].items():
+                fwd = fwd * vac[where] ** n
+            if step["gas_reactant"] is not None:
+                fwd = fwd * y[gas_index[step["gas_reactant"]]]
+            net = fwd
+            if step["reverse_index"] is not None:
+                rev = weight * k[step["reverse_index"]]
+                for idx, stoich in step["products"].items():
+                    rev = rev * theta[idx] ** stoich
+                for where, n in step["vacancies_right"].items():
+                    rev = rev * vac[where] ** n
+                if step["gas_product"] is not None:
+                    rev = rev * y[gas_index[step["gas_product"]]]
+                net = fwd - rev
+            out.append(net)
+        return jnp.stack(out)
+
+    def dtheta_dt(theta, y, k):
+        r = rates(theta, y, k)
+        d = jnp.zeros(n_ads)
+        for j, step in enumerate(kinetic):
+            for idx, stoich in step["reactants"].items():
+                d = d.at[idx].add(-stoich * r[j])
+            for idx, stoich in step["products"].items():
+                d = d.at[idx].add(stoich * r[j])
+        return d * inv_fraction
+
+    return dtheta_dt, rates
+
+
+def _multisite_projection(mech):
+    """``(project, inside)``: `_project` and the SDIRK2 simplex test, per site type.
+
+    Each type is its own simplex (its coverages and its vacancy sum to one),
+    so the globalisation clips and rescales each type separately, and a stage
+    is inside when every type's vacancy is non-negative.
+    """
+    groups = [g for g in _site_groups(mech) if len(g)]
+
+    def project(theta):
+        theta = jnp.clip(theta, 0.0, 1.0)
+        for g in groups:
+            total = jnp.sum(theta[g])
+            theta = theta.at[g].set(jnp.where(total > 1.0, theta[g] / total, theta[g]))
+        return theta
+
+    def inside(state):
+        ok = jnp.min(state) >= -SDIRK2_SIMPLEX_TOL
+        for g in groups:
+            ok = ok & (1.0 - jnp.sum(state[g]) >= -SDIRK2_SIMPLEX_TOL)
+        return ok
+
+    return project, inside
+
+
 def compile_rational_rhs(mech):
     """A mechanism with a lumped step: rates that divide by the vacancy.
 
@@ -229,9 +333,10 @@ def compile_rational_rhs(mech):
     trajectory whose roots all have theta_v > 0), and ``rates_at(theta,
     theta_v, y, k)`` with the vacancy supplied, which the step uses.
     """
-    from .mechanism import require_kinetic_steps
+    from .mechanism import require_kinetic_steps, require_single_site
 
     require_kinetic_steps(mech, "compile_rational_rhs")
+    require_single_site(mech, "compile_rational_rhs (a lumped step)")
     if not any(s["rate_sites"] < 0 for s in mech.steps):
         raise ValueError(f"{mech.spec_id} has no lumped step; use compile_rhs")
     n_ads = len(mech.adsorbates)
@@ -382,7 +487,9 @@ def compile_dae_rhs(mech):
     unconverged. The normaliser is numerical, not physical.
     """
     from .mechanism import require_kinetic_steps  # noqa: F401  (the sibling refusal)
+    from .mechanism import require_single_site
 
+    require_single_site(mech, "compile_dae_rhs (equilibrated steps)")
     positions = mech.equilibrated_steps
     if not positions:
         raise ValueError(f"{mech.spec_id} has no equilibrated step; use compile_rhs")
@@ -580,7 +687,7 @@ def _phase(body, x, n, f, tol):
     return x
 
 
-def _scan_sdirk2(call, state0, aux0, y, k, dt):
+def _scan_sdirk2(call, state0, aux0, y, k, dt, inside_simplex=None):
     """March a stage solver `call(state, aux, y, k, c) -> (state, aux, res)` --
     the root of x - state - c f(x) -- as Alexander's SDIRK2.
 
@@ -603,7 +710,11 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
     constants its second stage converged to a root with theta_O = -0.007 and
     theta_CO2* = -0.015 (2026-09-29), a solution of the scheme and not of the
     chemistry. On a measured PRBS feed at a fitted optimum no step left the
-    simplex, so the fallback costs nothing where the data lives."""
+    simplex, so the fallback costs nothing where the data lives.
+
+    ``inside_simplex(state)`` replaces the one-simplex test for a mechanism with
+    several site types (`_multisite_projection`); None keeps the program as it
+    was."""
     g = SDIRK2_GAMMA
     extra = (1.0 - g) / g
 
@@ -618,7 +729,10 @@ def _scan_sdirk2(call, state0, aux0, y, k, dt):
             s1, a1, r1 = call(state, aux, y0 + g * (y1 - y0), k, g * dt)
             s2, a2, r2 = call(state + extra * (s1 - state), a1, y1, k, g * dt)
             res = jnp.maximum(r1, r2)
-            inside = (jnp.min(s2) >= -SDIRK2_SIMPLEX_TOL) & (1.0 - jnp.sum(s2) >= -SDIRK2_SIMPLEX_TOL)
+            if inside_simplex is None:
+                inside = (jnp.min(s2) >= -SDIRK2_SIMPLEX_TOL) & (1.0 - jnp.sum(s2) >= -SDIRK2_SIMPLEX_TOL)
+            else:
+                inside = inside_simplex(s2)
             good = inside & (res <= NEWTON_ADMISSIBLE)
             return jax.lax.cond(good, lambda _: (s2, a2, res), be, None)
 
@@ -692,7 +806,7 @@ N_PROJECTED, N_POLISH = NEWTON_BUDGETS[BACKWARD_EULER_SOLVER]
 TRUST_RADIUS = 0.5
 
 
-def _make_step(dtheta_dt, budget=None, gate=None):
+def _make_step(dtheta_dt, budget=None, gate=None, project=None):
     """Close a single backward-Euler step over a mechanism's right-hand side.
 
     ``budget`` is the ``(projected, polish)`` iteration pair from
@@ -735,13 +849,17 @@ def _make_step(dtheta_dt, budget=None, gate=None):
     terminal iterate can make. The converged root is path-independent, which is
     also what removes the old primal's micro-discontinuities: LU pivot branches
     and projection kinks only ever moved the warm start within the basin.
+
+    ``project`` replaces `_project` for a mechanism with several site types
+    (each type its own simplex, `_multisite_projection`); None is `_project`.
     """
 
     n_projected, n_polish = budget or (N_PROJECTED, N_POLISH)
     gate_projected, gate_polish = gate or (None, None)
+    _project_here = _project if project is None else project
 
     def _step(theta, y1, k, dt):
-        guess = _project(theta + dt * dtheta_dt(theta, y1, k))
+        guess = _project_here(theta + dt * dtheta_dt(theta, y1, k))
 
         def residual(x):
             return x - theta - dt * dtheta_dt(x, y1, k)
@@ -750,7 +868,7 @@ def _make_step(dtheta_dt, budget=None, gate=None):
             jac = jax.jacfwd(f)
 
             def projected(x, _):
-                return _project(x - jnp.linalg.solve(jac(x), f(x))), None
+                return _project_here(x - jnp.linalg.solve(jac(x), f(x))), None
 
             def polish(x, _):
                 step = jnp.linalg.solve(jac(x), f(x))
@@ -1000,9 +1118,16 @@ def _compile_integrator(mech, solver=DEFAULT_SOLVER):
         dtheta_dt, rates, dtheta_dt_at = compile_rational_rhs(mech)
         step_fn = _make_rational_step(dtheta_dt, dtheta_dt_at, len(mech.adsorbates),
                                       _budget(solver), _gate(solver))
+    elif mech.multisite is not None:
+        # Several site types: the same Newton, each type its own simplex.
+        dtheta_dt, rates = compile_rhs(mech)
+        project, inside_simplex = _multisite_projection(mech)
+        step_fn = _make_step(dtheta_dt, _budget(solver), _gate(solver), project)
     else:
         dtheta_dt, rates = compile_rhs(mech)
         step_fn = _make_step(dtheta_dt, _budget(solver), _gate(solver))
+    if mech.multisite is None:
+        inside_simplex = None
     gas_index = {name: i for i, name in enumerate(mech.gas)}
 
     if solver in SDIRK2_SOLVERS:
@@ -1012,7 +1137,8 @@ def _compile_integrator(mech, solver=DEFAULT_SOLVER):
 
         @jax.jit
         def integrate(k, y, dt, theta0):
-            traj, _aux, worst = _scan_sdirk2(call, theta0, jnp.zeros(0), y, k, dt)
+            traj, _aux, worst = _scan_sdirk2(call, theta0, jnp.zeros(0), y, k, dt,
+                                             inside_simplex)
             return jnp.vstack([theta0[None, :], traj]), worst
     else:
         @jax.jit
@@ -1213,6 +1339,9 @@ def compile_quasi_steady_rhs(mech):
     """
     if not mech.quasi_steady:
         raise ValueError(f"{mech.spec_id} declares no quasi-steady species; use compile_rhs")
+    from .mechanism import require_single_site
+
+    require_single_site(mech, "compile_quasi_steady_rhs")
     if mech.equilibrated_steps:
         raise ValueError(f"{mech.spec_id}: quasi-steady species beside equilibrated steps are "
                          "a named follow-up")
@@ -1579,6 +1708,7 @@ def verify_against_discopt(mech, k, temperature_K, *, segments=None,
     from . import mechanism as _mech
 
     _mech.require_mass_action_rates(mech, "the discopt cross-check (verify_against_discopt)")
+    _mech.require_single_site(mech, "the discopt cross-check (verify_against_discopt)")
     if mech.equilibrated_steps:
         # discopt's evaluator sets kf = kr = 0 for an equilibrated step and
         # imposes no relation (`numeric._reject_equilibrated`), so there is no

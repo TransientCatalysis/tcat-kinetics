@@ -86,6 +86,29 @@ step's Newton solve starts from the previous solution, not from an explicit step
 the kinetic steps: where the algebraic system has more than one root, that is what keeps
 the child on its parent's branch.
 
+## Several site types
+
+A mechanism that declares more than one entry in `mechanism.sites` is read as several site
+types (`mechanism._parse_multisite`; schema 0.10.0 of the data standard for
+`mechanism.site_pairs`). Each adsorbate's coverage is a fraction of its OWN site type, and
+each type has its own vacancy, written in equations as the site's name (`*s`, `*h`; a bare
+`*` is refused there). Rates are per TOTAL site: a step on one site of type a is weighted by
+the site fraction f_a (`sites[].density`, normalised); a step on the ordered pair (a, b) by
+the pair fraction c_ab from `site_pairs` (the fraction of all ordered neighbour pairs that are
+(a, b): symmetric, summing to 1). Both directions carry the same weight, so equilibrium
+constants and thermodynamic closure keep their one-site meaning, and a coverage on type a
+moves as 1/f_a times its stoichiometric sum. An equation is one ordered placement: a mirror
+placement is a separate step. Random mixing (c_ab = f_a f_b) is plain mass action on
+coverages per total site. Two identical, equally coordinated types with every placement
+listed give the single-site model at any split (`tests/test_multisite.py`).
+
+Implemented on `compile_rhs` and the gradientless integrators (backward Euler, SDIRK2,
+Kvaerno3). Refused by name: a step on more than two sites, a two-site step without
+`site_pairs`, a step that moves a site between types, quasi-steady species, equilibrated
+steps, a `rate_law`, the axial and Kvaerno5 beds, the joint thermodynamic model, and the
+discopt model and cross-check (`validate_with_discopt`, which checks structure only, runs).
+A mechanism with one site type is unchanged, bit for bit.
+
 ## Contract
 
 `tcat-tool-standard/CONTRACT.md` is normative. Versioning: the `version` in `pyproject.toml` and

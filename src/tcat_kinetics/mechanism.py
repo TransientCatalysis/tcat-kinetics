@@ -28,6 +28,10 @@ from dataclasses import dataclass
 #: implemented (`from_document`).
 IMPLEMENTED_CONSTRAINTS = ("thermodynamic_closure", "equilibrated")
 
+#: Absolute tolerance on `mechanism.site_pairs`: the symmetry of each pair and
+#: the sum over ordered pairs. The data standard checks the same two rules.
+SITE_PAIR_TOLERANCE = 1e-9
+
 
 @dataclass(frozen=True)
 class Mechanism:
@@ -63,6 +67,16 @@ class Mechanism:
     #: step, and the reference term carries no constant. Empty for every
     #: mechanism before 2026-09-29.
     quasi_steady: tuple[dict, ...] = ()
+    #: None for a mechanism with ONE site type -- every specification before
+    #: 2026-12-07, and nothing that reads a single-site mechanism looks at it.
+    #: For several site types (`_parse_multisite`): ``{"sites": names,
+    #: "fractions": f per site (densities normalised to sum 1), "pairs":
+    #: {(a, b): c_ab} over ordered pairs of site names (symmetric, sums to 1;
+    #: empty when the specification declares none), "adsorbate_site": the site
+    #: index of each adsorbate}``. Coverages are then fractions of their OWN
+    #: site type, each type has its own vacancy, and every rate is per TOTAL
+    #: site, weighted by f (one-site step) or c (two-site step).
+    multisite: dict | None = None
 
     @property
     def quasi_steady_species(self) -> tuple[str, ...]:
@@ -108,6 +122,9 @@ class Mechanism:
                 extra = f"   [{step['constraint']['kind']}]"
             if step["rate_sites"] != step["sites_left"]:
                 extra += f"   [rate ~ theta_*^{step['rate_sites']}]"
+            if self.multisite is not None:
+                extra += (f"   [weight {step['site_weight']:g} on "
+                          f"({', '.join(step['site_placement'])})]")
             if step["denominator"] is not None:
                 extra += "   [/ (" + f"{step['denominator']['constant_term']:g} + " + " + ".join(
                     t["name"] for t in step["denominator"]["terms"]) + ")]"
@@ -115,8 +132,15 @@ class Mechanism:
         return "\n".join(lines)
 
 
-def _parse_side(text, adsorbates, gas):
+def _parse_side(text, adsorbates, gas, site_names=None, typed=None):
     """Parse one side of an equation into (gas name, adsorbate index counts, free sites).
+
+    ``site_names`` is given for a mechanism with SEVERAL site types: a free site
+    is then written as its site's name (``*s``, ``*h``) and counted per type
+    into ``typed`` (site index -> count) as well as into the total. A bare
+    ``*`` there is refused: it names no site type, and reading it as one of
+    them would be a guess. With one site type (``site_names`` None) nothing
+    changes: ``*`` is the free site.
 
     Deliberately small: the specification is validated upstream, and a permissive
     parser here would accept a mechanism the standard already rejected.
@@ -138,7 +162,15 @@ def _parse_side(text, adsorbates, gas):
         head = token.split(None, 1)
         if len(head) == 2 and head[0].isdigit():
             stoich, token = int(head[0]), head[1].strip()
-        if token == "*":
+        if site_names is not None and token in site_names:
+            free_sites += stoich
+            where = site_names.index(token)
+            typed[where] = typed.get(where, 0) + stoich
+        elif token == "*" and site_names is not None:
+            raise ValueError(
+                f"{text.strip()!r} writes a bare '*' in a mechanism with site types "
+                f"{list(site_names)}; write the free site as its site's name")
+        elif token == "*":
             free_sites += stoich
         elif token in adsorbates:
             idx = adsorbates.index(token)
@@ -176,6 +208,10 @@ def from_document(document: dict) -> Mechanism:
     body = document["mechanism"]
     adsorbates = tuple(a["name"] for a in body["adsorbates"])
     gas = tuple(g["name"] for g in body["gas"])
+    # Several site types change how every rate is read (`_parse_multisite`);
+    # one site type leaves this parser exactly as it was.
+    site_names = tuple(s["name"] for s in body["sites"])
+    multi = len(site_names) > 1
     quasi_steady = _parse_quasi_steady(body, adsorbates)
     # (step_number, direction) of every reference term: the term carries no
     # constant slot, because in the limit its constant is what the scaled
@@ -189,9 +225,17 @@ def from_document(document: dict) -> Mechanism:
         if "->" not in equation:
             raise ValueError(f"step {i}: {equation!r} has no '->'")
         left, right = equation.split("->", 1)
+        typed_left: dict[int, int] = {}
+        typed_right: dict[int, int] = {}
         try:
-            g_left, c_left, sites_left = _parse_side(left, adsorbates, gas)
-            g_right, c_right, sites_right = _parse_side(right, adsorbates, gas)
+            if multi:
+                g_left, c_left, sites_left = _parse_side(left, adsorbates, gas,
+                                                         site_names, typed_left)
+                g_right, c_right, sites_right = _parse_side(right, adsorbates, gas,
+                                                            site_names, typed_right)
+            else:
+                g_left, c_left, sites_left = _parse_side(left, adsorbates, gas)
+                g_right, c_right, sites_right = _parse_side(right, adsorbates, gas)
         except ValueError as exc:
             raise ValueError(f"step {i} ({raw.get('name', equation)!r}): {exc}") from None
 
@@ -309,6 +353,10 @@ def from_document(document: dict) -> Mechanism:
             "forward_unit": (i, "forward") in unit_terms,
             "reverse_unit": (i, "reverse") in unit_terms,
         })
+        if multi:
+            # Per-type free sites, read only by the multi-site rate body.
+            steps[-1]["vacancies_left"] = typed_left
+            steps[-1]["vacancies_right"] = typed_right
 
     # Second pass: a step whose reverse is fixed by thermodynamic closure gets a
     # DERIVED slot after every free constant. The slot makes the integrator's
@@ -344,7 +392,18 @@ def from_document(document: dict) -> Mechanism:
 
     if quasi_steady:
         _check_quasi_steady(quasi_steady, steps, adsorbates)
+    multisite = None
+    if multi:
+        multisite = _parse_multisite(document, body, site_names, adsorbates, steps)
+    elif body.get("site_pairs"):
+        # One site type: its only ordered pair is (site, site), fraction 1.
+        # Checked so a malformed block is not carried silently, then unused.
+        pairs = _parse_site_pairs(document, body, site_names)
+        if abs(pairs.get((site_names[0], site_names[0]), 0.0) - 1.0) > SITE_PAIR_TOLERANCE:
+            raise ValueError(f"{document['spec_id']}: site_pairs on a one-site mechanism "
+                             "must be that site with itself, fraction 1")
     return Mechanism(
+        multisite=multisite,
         quasi_steady=quasi_steady,
         spec_id=document["spec_id"],
         name=document.get("name", document["spec_id"]),
@@ -359,6 +418,158 @@ def from_document(document: dict) -> Mechanism:
         parameter_transform=document.get("parameter_transform", "none"),
         document=document,
     )
+
+
+def _parse_site_pairs(document: dict, body: dict, site_names) -> dict:
+    """`mechanism.site_pairs` as a symmetric ``{(a, b): c}`` over ordered pairs.
+
+    c_ab is the fraction of all ORDERED nearest-neighbour pairs of sites that
+    are (a, b): a count of pairs, normalised per total site. It is symmetric by
+    construction (every a-b contact is one (a, b) and one (b, a) ordered pair),
+    and the ordered pairs sum to one. Pair COUNTS rather than per-site
+    neighbour shares, because a share w(b|a) balances against w(a|b) only when
+    the two types have the same coordination, and step and hollow sites do not.
+    An entry may give either order once, or both orders with equal fractions;
+    an absent pair is zero. Random mixing is c_ab = f_a f_b; segregated is
+    c_aa = f_a and c_ab = 0.
+    """
+    spec = document.get("spec_id", "?")
+    pairs: dict[tuple[str, str], float] = {}
+    given: set[tuple[str, str]] = set()
+    for n, entry in enumerate(body.get("site_pairs") or []):
+        a, b = entry["sites"]
+        c = float(entry["fraction"])
+        for name in (a, b):
+            if name not in site_names:
+                raise ValueError(f"{spec}: site_pairs[{n}] names {name!r}, which is not a "
+                                 f"declared site {list(site_names)}")
+        if not 0.0 <= c <= 1.0:
+            raise ValueError(f"{spec}: site_pairs[{n}] ({a}, {b}) has fraction {c}, "
+                             "outside [0, 1]")
+        if (a, b) in given:
+            raise ValueError(f"{spec}: site_pairs gives ({a}, {b}) twice")
+        given.add((a, b))
+        for key in ((a, b), (b, a)):
+            if key in pairs and abs(pairs[key] - c) > SITE_PAIR_TOLERANCE:
+                raise ValueError(
+                    f"{spec}: site_pairs gives ({a}, {b}) = {c} and ({b}, {a}) = "
+                    f"{pairs[key]}; ordered pair fractions are symmetric (every "
+                    "a-b contact is one ordered pair each way)")
+            pairs[key] = c
+    if pairs:
+        total = sum(pairs.values())
+        if abs(total - 1.0) > SITE_PAIR_TOLERANCE:
+            raise ValueError(
+                f"{spec}: site_pairs sum to {total:.12g} over ordered pairs (a pair of two "
+                "different types counts once in each order); they are fractions of "
+                "all ordered neighbour pairs and must sum to 1")
+    return pairs
+
+
+def _parse_multisite(document: dict, body: dict, site_names, adsorbates, steps) -> dict:
+    """Site fractions, pair fractions and per-step weights for several site types.
+
+    THE MODEL. Each adsorbate's coverage is a fraction of its OWN site type,
+    each type has its own vacancy (1 minus the coverages on that type), and
+    every rate is per TOTAL site: a step on one site of type a carries the
+    site fraction f_a, a step on an ordered pair (a, b) of neighbouring sites
+    carries the pair fraction c_ab, and both directions carry the same weight
+    -- so an equilibrium constant, detailed balance and thermodynamic closure
+    mean what they mean on one site type. A coverage on type a then moves as
+    (1 / f_a) times the stoichiometric sum. With one site type f = c = 1 and
+    this is the single-site model. Two types that are identical (same
+    energetics, every species allowed on both, every placement of every
+    two-site step listed, and the same coordination) give back the single-site
+    model whatever the split; plain mass action on coverages per TOTAL site
+    does not (it gives f_a^2 + f_b^2 of the rate).
+
+    AN EQUATION IS ONE ORDERED PLACEMENT. ``CO2*s + *h -> CO*s + O*h`` is the
+    placement (s, h) with weight c_sh; its mirror ``CO2*h + *s -> ...`` is a
+    different step. A step whose two sites do the SAME thing on different types
+    (``H2 + *s + *h -> H*s + H*h``) has two ordered placements that read as one
+    equation: list it twice, or carry the factor 2 in its constant.
+
+    REFUSED by name rather than half-supported: a step on more than two sites;
+    a two-site step without `mechanism.site_pairs`; a step that does not
+    conserve each site type; and the limits this rate body does not yet carry
+    on several site types (quasi-steady species, equilibrated steps, a
+    `rate_law`).
+    """
+    spec = document.get("spec_id", "?")
+    site_of = {}
+    for a in body["adsorbates"]:
+        if a["site"] not in site_names:
+            raise ValueError(f"{spec}: adsorbate {a['name']!r} sits on {a['site']!r}, which "
+                             f"is not a declared site {list(site_names)}")
+        site_of[adsorbates.index(a["name"])] = site_names.index(a["site"])
+    density = [float(s.get("density", 1.0)) for s in body["sites"]]
+    fractions = tuple(d / sum(density) for d in density)
+    pairs = _parse_site_pairs(document, body, site_names)
+    unsupported = "on several site types, which this rate body does not yet carry"
+    if body.get("quasi_steady"):
+        raise ValueError(f"{spec}: quasi-steady species are refused {unsupported}")
+    for step in steps:
+        label = f"{spec}: step {step['step_number']} ({step['name']!r})"
+        c = step["constraint"]
+        if c is not None and (c["kind"] == "equilibrated" or c.get("equilibrated")):
+            raise ValueError(f"{label} is quasi-equilibrated; refused {unsupported}")
+        if step["denominator"] is not None or step["rate_sites"] != step["sites_left"]:
+            raise ValueError(f"{label} declares a rate_law; refused {unsupported}")
+        sides = []
+        for counts, vacant in ((step["reactants"], step["vacancies_left"]),
+                               (step["products"], step["vacancies_right"])):
+            use = [0] * len(site_names)
+            for idx, n in counts.items():
+                use[site_of[idx]] += n
+            for where, n in vacant.items():
+                use[where] += n
+            sides.append(use)
+        if sides[0] != sides[1]:
+            raise ValueError(
+                f"{label} occupies sites {dict(zip(site_names, sides[0]))} on the left and "
+                f"{dict(zip(site_names, sides[1]))} on the right; each site type must be "
+                "conserved by every step")
+        placement = tuple(site_names[w] for w, n in enumerate(sides[0]) for _ in range(n))
+        if len(placement) == 1:
+            weight = fractions[site_names.index(placement[0])]
+        elif len(placement) == 2:
+            if not body.get("site_pairs"):
+                raise ValueError(
+                    f"{label} occupies two sites ({', '.join(placement)}) and the mechanism "
+                    "declares no mechanism.site_pairs; a two-site rate on several site types "
+                    "needs the pair fractions, and none is assumed")
+            weight = pairs.get(placement, 0.0)
+        else:
+            raise ValueError(
+                f"{label} occupies {len(placement)} sites ({', '.join(placement) or 'none'}); "
+                "steps on one or two sites are implemented on several site types")
+        step["site_placement"] = placement
+        step["site_weight"] = float(weight)
+    return {
+        "sites": tuple(site_names),
+        "fractions": fractions,
+        "pairs": dict(pairs),
+        "adsorbate_site": tuple(site_of[i] for i in range(len(adsorbates))),
+    }
+
+
+def require_single_site(mech: "Mechanism", where: str) -> None:
+    """Refuse a mechanism with several site types, naming the caller.
+
+    Paths that compute rates, vacancies or projections on their own (the beds,
+    the joint thermodynamic model, the discopt numerics, the algebraic
+    integrators) read ONE vacancy, 1 - sum(theta), and an unweighted rate;
+    given a multi-site mechanism they would integrate a different model under
+    the same specification id. Only the plain mass-action body
+    (`integrate._compile_kinetic_part`) and the gradientless and Kvaerno3
+    integrators built on it carry several site types.
+    """
+    if mech.multisite is not None:
+        raise ValueError(
+            f"{mech.spec_id}: {where} does not implement several site types, and this "
+            f"mechanism declares {list(mech.multisite['sites'])}. The gradientless "
+            "integrator (`compile_integrator`, backward-Euler, SDIRK2 and Kvaerno3 "
+            "solvers) and `compile_rhs` do.")
 
 
 def _parse_quasi_steady(body: dict, adsorbates) -> tuple[dict, ...]:
@@ -628,9 +839,16 @@ def validate_with_discopt(mech: Mechanism, constants, temperature_K, **gas_fract
 
 
 def build(mech: Mechanism, constants, temperature_K, **gas_fractions):
-    """Instantiate the discopt-mkm ``(model, reactor)`` pair."""
+    """Instantiate the discopt-mkm ``(model, reactor)`` pair.
+
+    Refuses several site types: the rendered spec carries the unweighted
+    constants, and discopt's rate convention on several sites is not the
+    per-total-site, pair-weighted one integrated here. Structure
+    (`validate_with_discopt`: element and site balance) does not depend on it.
+    """
     import discopt.mkm as mk
 
+    require_single_site(mech, "the discopt model (mechanism.build)")
     return mk.from_spec(to_discopt_spec(mech, constants, temperature_K, **gas_fractions))
 
 
