@@ -109,6 +109,10 @@ steps, a `rate_law`, the axial and Kvaerno5 beds, the joint thermodynamic model,
 discopt model and cross-check (`validate_with_discopt`, which checks structure only, runs).
 A mechanism with one site type is unchanged, bit for bit.
 
+`integrate.compile_multisite_rates(mech)` returns the net and directional rates with the
+vacancies passed in rather than computed as 1 - sum(theta), for callers that solve for
+coverages themselves and need the vacancy to full relative precision when it is small.
+
 ## Contract
 
 `tcat-tool-standard/CONTRACT.md` is normative. Versioning: the `version` in `pyproject.toml` and
