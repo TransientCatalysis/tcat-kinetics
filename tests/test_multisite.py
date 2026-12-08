@@ -584,3 +584,81 @@ def test_thermodynamic_closure_on_two_site_types_derives_the_one_site_reverse():
         e1 = np.asarray(thermo.closure_map(m1, T).extend_log10(jnp.asarray(x)))
         e2 = np.asarray(thermo.closure_map(m2, T).extend_log10(jnp.asarray(x)))
         np.testing.assert_array_equal(e1, e2)
+
+
+# ------------------------------------- 4. vacancies supplied by the caller
+
+
+def _random_mixing_example(f_s=0.5):
+    doc = _example_doc()
+    doc["mechanism"]["sites"] = [{"name": "*s", "density": f_s},
+                                 {"name": "*h", "density": 1.0 - f_s}]
+    doc["mechanism"]["site_pairs"] = [
+        {"sites": [a, b], "fraction": c} for (a, b), c in random_mixing(f_s).items()]
+    return mk.from_document(doc)
+
+
+def test_supplying_the_remainder_vacancies_is_compile_rhs_bit_for_bit():
+    mech = _random_mixing_example()
+    _, rates = it.compile_rhs(mech)
+    rates_at, directional_at = it.compile_multisite_rates(mech)
+    kf, kr = _campaign_constants(750.0)
+    k = jnp.asarray(np.ravel(np.column_stack([kf, kr])))
+    y = jnp.asarray([0.45, 0.45, 0.05, 0.05])
+    s_idx = [i for i, a in enumerate(mech.adsorbates) if a.endswith("*s")]
+    h_idx = [i for i, a in enumerate(mech.adsorbates) if a.endswith("*h")]
+    rng = np.random.default_rng(5)
+    for _ in range(5):
+        theta = np.zeros(len(mech.adsorbates))
+        theta[s_idx] = rng.dirichlet(np.ones(len(s_idx) + 1))[:-1]
+        theta[h_idx] = rng.dirichlet(np.ones(len(h_idx) + 1))[:-1]
+        theta = jnp.asarray(theta)
+        order = [s_idx, h_idx] if mech.multisite["sites"] == ("*s", "*h") else [h_idx, s_idx]
+        vac = [1.0 - jnp.sum(theta[jnp.asarray(g)]) for g in order]
+        assert np.array_equal(np.asarray(rates_at(theta, vac, y, k)), np.asarray(rates(theta, y, k)))
+        fwd, rev = directional_at(theta, vac, y, k)
+        assert np.array_equal(np.asarray(fwd - rev), np.asarray(rates(theta, y, k)))
+
+
+def test_a_supplied_vacancy_keeps_every_digit_near_a_full_site_type():
+    """At a step-site vacancy of 1e-12 the remainder 1 - sum(theta) keeps about
+    four significant digits; supplied, the forward and reverse rates are exact
+    to rounding (checked against 50-digit arithmetic)."""
+    mpmath = pytest.importorskip("mpmath")
+    mpmath.mp.dps = 50
+    mech = _random_mixing_example()
+    _, directional_at = it.compile_multisite_rates(mech)
+    kf, kr = _campaign_constants(750.0)
+    k = np.ravel(np.column_stack([kf, kr]))
+    y = np.array([0.45, 0.45, 0.05, 0.05])
+    sites = list(mech.multisite["sites"])
+    v_s = 1e-12
+    share = {"CO2*s": 0.01, "CO*s": 0.95, "O*s": 0.02, "OH*s": 0.015, "H2O*s": 0.005}
+    theta = np.array([share[a] if a.endswith("*s") else 0.4 for a in mech.adsorbates])
+    scale = (1.0 - v_s) / sum(share.values())
+    theta = np.array([t * scale if a.endswith("*s") else t for a, t in zip(mech.adsorbates, theta)])
+    vac = [v_s if s == "*s" else 0.6 for s in sites]
+    fwd, rev = (np.asarray(v) for v in directional_at(jnp.asarray(theta), vac, jnp.asarray(y), jnp.asarray(k)))
+    gas_index = {g: i for i, g in enumerate(mech.gas)}
+    for j, step in enumerate(mech.steps):
+        for side, kk, part, vacs, gas, got in (
+                ("f", k[step["forward_index"]], step["reactants"], step["vacancies_left"], step["gas_reactant"], fwd[j]),
+                ("r", None if step["reverse_index"] is None else k[step["reverse_index"]],
+                 step["products"], step["vacancies_right"], step["gas_product"], rev[j])):
+            if kk is None:
+                assert got == 0.0
+                continue
+            exact = mpmath.mpf(step["site_weight"]) * mpmath.mpf(kk)
+            for idx, n in part.items():
+                exact *= mpmath.mpf(theta[idx]) ** n
+            for where, n in vacs.items():
+                exact *= mpmath.mpf(vac[where]) ** n
+            if gas is not None:
+                exact *= mpmath.mpf(y[gas_index[gas]])
+            assert abs(mpmath.mpf(got) - exact) <= 1e-14 * abs(exact), (step["name"], side)
+
+
+def test_compile_multisite_rates_refuses_a_one_site_mechanism():
+    mech, _ = single_site()
+    with pytest.raises(ValueError, match="one site type"):
+        it.compile_multisite_rates(mech)

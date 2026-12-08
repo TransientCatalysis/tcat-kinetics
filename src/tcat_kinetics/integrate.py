@@ -233,6 +233,19 @@ def _compile_multisite_part(mech, kinetic):
     action only (`_parse_multisite` refuses a rate_law, an equilibrated step
     and a quasi-steady species on several site types).
     """
+    dtheta_dt, rates, _ = _multisite_bodies(mech, kinetic)
+    return dtheta_dt, rates
+
+
+def _multisite_bodies(mech, kinetic):
+    """``(dtheta_dt, rates, directional_at)`` for several site types.
+
+    ``directional_at(theta, vacancies, y, k)`` returns the forward and reverse
+    rates of every step (zero reverse for an irreversible one) with each site
+    type's vacancy SUPPLIED, in the mechanism's site order. ``rates`` is
+    ``forward - reverse`` with the vacancies taken as 1 minus the coverages,
+    computed in exactly the operation order it always was.
+    """
     n_ads = len(mech.adsorbates)
     n_slots = mech.n_slots
     gas_index = {name: i for i, name in enumerate(mech.gas)}
@@ -245,11 +258,12 @@ def _compile_multisite_part(mech, kinetic):
     def vacancies(theta):
         return [1.0 - jnp.sum(theta[g]) if len(g) else jnp.asarray(1.0) for g in groups]
 
-    def rates(theta, y, k):
-        """Rate of progress of each step, per total site."""
+    def directional_at(theta, vac, y, k):
+        """Forward and reverse rate of each step, per total site, vacancies supplied."""
         require_slot_count(k, n_slots, "the multi-site mass-action rate body")
-        vac = vacancies(theta)
-        out = []
+        if len(vac) != len(groups):
+            raise ValueError(f"{len(vac)} vacancies supplied for {len(groups)} site types")
+        fwds, revs = [], []
         for step in kinetic:
             weight = step["site_weight"]
             fwd = weight * k[step["forward_index"]]
@@ -259,7 +273,7 @@ def _compile_multisite_part(mech, kinetic):
                 fwd = fwd * vac[where] ** n
             if step["gas_reactant"] is not None:
                 fwd = fwd * y[gas_index[step["gas_reactant"]]]
-            net = fwd
+            rev = jnp.zeros_like(fwd)
             if step["reverse_index"] is not None:
                 rev = weight * k[step["reverse_index"]]
                 for idx, stoich in step["products"].items():
@@ -268,9 +282,14 @@ def _compile_multisite_part(mech, kinetic):
                     rev = rev * vac[where] ** n
                 if step["gas_product"] is not None:
                     rev = rev * y[gas_index[step["gas_product"]]]
-                net = fwd - rev
-            out.append(net)
-        return jnp.stack(out)
+            fwds.append(fwd)
+            revs.append(rev)
+        return jnp.stack(fwds), jnp.stack(revs)
+
+    def rates(theta, y, k):
+        """Rate of progress of each step, per total site."""
+        fwd, rev = directional_at(theta, vacancies(theta), y, k)
+        return fwd - rev
 
     def dtheta_dt(theta, y, k):
         r = rates(theta, y, k)
@@ -282,7 +301,40 @@ def _compile_multisite_part(mech, kinetic):
                 d = d.at[idx].add(stoich * r[j])
         return d * inv_fraction
 
-    return dtheta_dt, rates
+    return dtheta_dt, rates, directional_at
+
+
+def compile_multisite_rates(mech):
+    """Rates of a several-site-type mechanism with each vacancy SUPPLIED.
+
+    `compile_rhs` takes each type's vacancy as 1 minus its coverages. Near a
+    saturated site type that subtraction keeps few significant digits, and a
+    caller that carries the vacancy itself (a log-coverage solver, say) needs
+    rates accurate to the last digit there. The analogue of
+    `compile_rational_rhs`'s ``rates_at`` for several site types.
+
+    Returns ``(rates_at, directional_at)``:
+    ``rates_at(theta, vacancies, y, k)`` the net rate of every step and
+    ``directional_at(theta, vacancies, y, k)`` its forward and reverse rates
+    (gross rates), both per total site. ``vacancies`` is one value per site
+    type, in the order of the mechanism's site declaration; ``theta`` as in
+    `compile_rhs` (fractions of each adsorbate's own site type).
+    """
+    from .mechanism import require_kinetic_steps, require_mass_action_rates
+
+    require_kinetic_steps(mech, "compile_multisite_rates")
+    require_mass_action_rates(mech, "compile_multisite_rates")
+    if mech.multisite is None:
+        raise ValueError(f"{mech.spec_id} has one site type; use compile_rhs "
+                         "(or compile_rational_rhs for a supplied vacancy)")
+    _compile_kinetic_part(mech, list(mech.steps))  # the same checks compile_rhs makes
+    _, _, directional_at = _multisite_bodies(mech, list(mech.steps))
+
+    def rates_at(theta, vac, y, k):
+        fwd, rev = directional_at(theta, vac, y, k)
+        return fwd - rev
+
+    return rates_at, directional_at
 
 
 def _multisite_projection(mech):
