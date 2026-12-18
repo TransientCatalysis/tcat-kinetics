@@ -416,12 +416,51 @@ SURFACE_STEPS = {
 }
 DEFAULT_SURFACE_STEP = "backward-euler-damped"
 
+#: What the bed holds when the integration begins (`compile_axial_integrator`'s
+#: `bed_start`). Part of what a fit computes: the start changes the trajectory, so
+#: a caller that hashes a solver name or parameter must map it to one value here.
+#:
+#: `clean`: no gas anywhere and a bare surface, then the measured inlet is switched
+#: on. The reference's convention, and the default. Its first feed front enters an
+#: empty tube, which is the sharpest front a run ever sees: `upwind2`/`centred`
+#: transport undershoots it, the surface solve is then fed a negative gas activity,
+#: and every certificate failure of tcat-kinetics#7's real-data sweep that was not a
+#: Newton budget lived in that first half second.
+#:
+#: `feed`: the bed as a reactor that has been running on its first inlet row for a
+#: long time -- the state a real PRBS run starts from. The gas is that row at every
+#: node; the coverages are the steady state of the run's OWN surface equations
+#: under it, reached from the passed `theta0` by a hold of `FEED_HOLD_STEPS`
+#: backward-Euler steps from the run's `dt`, each `FEED_HOLD_GROWTH` times the last
+#: (pseudo-transient continuation: the root the clean surface relaxes to, not
+#: whichever root a bare Newton lands on). Only a state with no net reaction is a
+#: steady state of the BED with uniform gas, so the start's residual -- the surface
+#: rate and the gas source, each as its change over one transit of the bed -- joins the
+#: certificate: a first row that reacts (CO and O2 together) is refused as
+#: inadmissible rather than started from a state that is not one.
+BED_STARTS = ("clean", "feed")
+DEFAULT_BED_START = "clean"
+#: The feed hold's constants. Part of what `feed` means, never knobs: 48 doublings
+#: from a 1 ms step reach ~1e11 s, past any relaxation a surface has. The hold always
+#: uses the gated 20+20 step, whatever `surface_step` the run uses, so `feed` names
+#: one state under either step.
+FEED_HOLD_STEPS = 48
+FEED_HOLD_GROWTH = 2.0
+FEED_HOLD_STEP = "backward-euler-gated-20x20"
+
 
 def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
                              velocity: str = "psu-variable",
                              rate_basis: str = "per-catalyst-mass",
-                             surface_step: str = DEFAULT_SURFACE_STEP):
+                             surface_step: str = DEFAULT_SURFACE_STEP,
+                             bed_start: str = DEFAULT_BED_START):
     """Compile ``(integrate, outlet)`` for one mechanism on one bed.
+
+    `bed_start` names what the bed holds when the run begins (`BED_STARTS`). Under
+    `feed` the passed ``theta0`` is where the feed hold starts and ``c0`` is not
+    read: the gas is the first inlet row at every node. `integrate.start(k, inlet,
+    theta0, c0)` returns the ``(theta, c, residual)`` the run begins from, and the
+    residual is folded into every certificate.
 
     `surface_step` names the node-local Newton solve (`SURFACE_STEPS`); it is part
     of the bed solver's identity, so a caller that hashes a solver name must map
@@ -462,6 +501,11 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         raise ValueError(
             f"surface_step {surface_step!r} is not implemented; this spoke implements "
             f"{list(SURFACE_STEPS)}"
+        )
+    if bed_start not in BED_STARTS:
+        raise ValueError(
+            f"bed_start {bed_start!r} is not implemented; this spoke implements "
+            f"{list(BED_STARTS)}"
         )
     from .mechanism import require_single_site
 
@@ -601,6 +645,36 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
             c_new = c_new.at[1:].add(dt * expansion(c))
         return c_new, theta_new, jnp.max(res)
 
+    #: The gas residence time of the bed at the feed velocity, s.
+    transit = bed.length_m * void / us0
+    hold_budget, hold_gate = SURFACE_STEPS[FEED_HOLD_STEP]
+    hold_step = _make_step(surface_rhs, hold_budget, hold_gate)
+
+    def start(k, inlet, theta0, c0):
+        """``(theta, c, residual)`` the run begins from (`BED_STARTS`)."""
+        if bed_start == "clean":
+            return theta0, c0, jnp.asarray(0.0)
+        feed = inlet[0]
+        activity = to_activity(feed)
+
+        def hold(carry, _):
+            theta, h = carry
+            theta, _res = hold_step(theta, activity, k, h)
+            return (theta, h * FEED_HOLD_GROWTH), None
+
+        (theta, _), _ = jax.lax.scan(hold, (theta0[0], dt), None, length=FEED_HOLD_STEPS)
+        # The start's certificate: how far the coverages, and the gas as a mole
+        # fraction, would move over ONE TRANSIT of the bed at that state. Zero
+        # exactly at a steady state of the bed with uniform gas. Measured over the
+        # transit and not over a run step, because a residual scaled by dt would
+        # let a reactive first row through at a small enough step.
+        surface_res = transit * jnp.max(jnp.abs(surface_rhs(theta, activity, k)))
+        gas_res = (transit * coupling
+                   * jnp.max(jnp.abs(rates(theta, activity, k) @ nu)) / c_total)
+        return (jnp.tile(theta[None, :], (grid.n_nodes, 1)),
+                jnp.tile(feed[None, :], (n_unk, 1)),
+                jnp.maximum(surface_res, gas_res))
+
     def advance(k, carry, inlet_mid):
         """One Strang step: transport half, node-local reaction, transport half."""
         c, theta, worst = carry
@@ -620,13 +694,14 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         is the worst implicit-solve residual over every node and step, the
         convergence certificate for the stiff surface half.
         """
+        theta0, c0, worst0 = start(k, inlet, theta0, c0)
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
             c, theta, worst = advance(k, carry, inlet_mid)
             return (c, theta, worst), (c, theta)
 
-        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (c0, theta0, 0.0), mid)
+        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (c0, theta0, worst0), mid)
         return (jnp.concatenate([c0[None, ...], cs]),
                 jnp.concatenate([theta0[None, ...], thetas]),
                 worst)
@@ -643,13 +718,14 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
 
         Returns ``(outlet concentrations (n_step, n_gas), newton_residual_max)``.
         """
+        theta0, c0, worst0 = start(k, inlet, theta0, c0)
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
             c, theta, worst = advance(k, carry, inlet_mid)
             return (c, theta, worst), c[-1]
 
-        (_, _, worst), last = jax.lax.scan(body, (c0, theta0, 0.0), mid)
+        (_, _, worst), last = jax.lax.scan(body, (c0, theta0, worst0), mid)
         return jnp.concatenate([c0[-1][None, :], last]), worst
 
     @jax.jit
@@ -715,6 +791,7 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         and the caller is the one that knows the window. Costs one more
         integration.
         """
+        theta0, c0, _ = start(k, inlet, theta0, c0)
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
@@ -733,6 +810,7 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
                          "surface_after_reaction", "surface_sum_excess"), per_step.T))
 
     integrate.feasibility = feasibility
+    integrate.start = jax.jit(start)
     outlet.all = outlet_all
     outlet.with_certificate = integrate_outlet
     return integrate, outlet
