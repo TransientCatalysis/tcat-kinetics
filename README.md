@@ -34,7 +34,7 @@ JAX clamps an out-of-range index instead of raising.
 | integrator | where | certificate |
 |---|---|---|
 | `integrate.compile_integrator` | the gradientless reactor: SDIRK2 (default), backward Euler by name, and the experimental Kvaerno3 | worst Newton residual, admissible at or below `NEWTON_ADMISSIBLE` (1e-6) |
-| `axial.compile_axial_integrator` | the axially dispersed bed (`backward-euler-damped`): Strang split, first order in `dt` | worst Newton residual |
+| `axial.compile_axial_integrator` | the axially dispersed bed (`backward-euler-damped`, or `surface_step="backward-euler-gated-20x20"`): Strang split, first order in `dt` | worst Newton residual; `integrate.feasibility` reports per-step negativity, which the residual cannot see |
 | `adaptive.compile_kvaerno5_integrator` | the same bed under Kvaerno5 with error control (`kvaerno5-diffrax`, the `adaptive` extra): the bed solver for numbers to quote | 0 or +inf; rejected steps apart (`outlet.rejected_steps`) |
 
 `compile_integrator` is cached per (mechanism document, solver). A bed specification that
