@@ -34,7 +34,7 @@ JAX clamps an out-of-range index instead of raising.
 | integrator | where | certificate |
 |---|---|---|
 | `integrate.compile_integrator` | the gradientless reactor: SDIRK2 (default), backward Euler by name, and the experimental Kvaerno3 | worst Newton residual, admissible at or below `NEWTON_ADMISSIBLE` (1e-6) |
-| `axial.compile_axial_integrator` | the axially dispersed bed (`backward-euler-damped`, or `surface_step="backward-euler-gated-20x20"`): Strang split, first order in `dt` | worst Newton residual; `integrate.feasibility` reports per-step negativity, which the residual cannot see; `bed_start="feed"` starts from the first inlet row over its steady surface instead of an empty bed, and folds the start's residual into the certificate |
+| `axial.compile_axial_integrator` | the axially dispersed bed (`backward-euler-damped`, or `surface_step="backward-euler-gated-20x20"`): Strang split, first order in `dt` | worst Newton residual; `integrate.feasibility` reports per-step negativity, which the residual cannot see; `bed_start="carrier"` starts from the declared carrier stream (`build_operators(carrier_mol_frac=...)`) over its equilibrium surface -- the Boltzmann coverages of `boltzmann.equilibrium_guess`, polished by a projected hold -- instead of an empty bed, and folds the start's residual and any distance outside the simplex into the certificate (`feed`, 0.4.0, is withdrawn) |
 | `adaptive.compile_kvaerno5_integrator` | the same bed under Kvaerno5 with error control (`kvaerno5-diffrax`, the `adaptive` extra): the bed solver for numbers to quote | 0 or +inf; rejected steps apart (`outlet.rejected_steps`) |
 
 `compile_integrator` is cached per (mechanism document, solver). A bed specification that

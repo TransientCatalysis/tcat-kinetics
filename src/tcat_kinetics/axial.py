@@ -57,6 +57,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import boltzmann as _boltzmann
 from . import transport as _tr
 from .integrate import (AXIAL_NEWTON_BUDGET, GATED_POLISH_TOL, GATED_PROJECTED_TOL,
                         _make_step, compile_rhs)
@@ -271,8 +272,13 @@ def build_operators(mech, bed: Bed, grid: AxialGrid, *, temperature_K: float,
                     pressure_Pa: float, feed_mol_frac: dict, total_flow_m3_s: float,
                     dt: float, carrier: str = "He", tracer: str | None = None,
                     injector_fraction: float | None = None,
-                    injector_species: str | None = None):
+                    injector_species: str | None = None,
+                    carrier_mol_frac: dict | None = None):
     """Everything about the bed that does not depend on a fitted constant.
+
+    ``carrier_mol_frac`` is the composition of the steady stream alone -- what the
+    reactor is fed with the injector valve shut. Only `bed_start="carrier"` reads it;
+    mechanism gases it does not name are absent from it.
 
     Split out from `compile_axial_integrator` because the tracer simulation (which has
     no mechanism at all) needs exactly this and nothing else, and because it is what
@@ -320,6 +326,8 @@ def build_operators(mech, bed: Bed, grid: AxialGrid, *, temperature_K: float,
         "inert_feed_fraction": _inert_feed_fraction(
             species, feed_mol_frac, injector_species,
             1.0 if injector_fraction is None else float(injector_fraction)),
+        "carrier_mol_frac": (None if carrier_mol_frac is None else
+                             np.array([float(carrier_mol_frac.get(s, 0.0)) for s in species])),
     }
 
 
@@ -427,26 +435,35 @@ DEFAULT_SURFACE_STEP = "backward-euler-damped"
 #: and every certificate failure of tcat-kinetics#7's real-data sweep that was not a
 #: Newton budget lived in that first half second.
 #:
-#: `feed`: the bed as a reactor that has been running on its first inlet row for a
-#: long time -- the state a real PRBS run starts from. The gas is that row at every
-#: node; the coverages are the steady state of the run's OWN surface equations
-#: under it, reached from the passed `theta0` by a hold of `FEED_HOLD_STEPS`
-#: backward-Euler steps from the run's `dt`, each `FEED_HOLD_GROWTH` times the last
-#: (pseudo-transient continuation: the root the clean surface relaxes to, not
-#: whichever root a bare Newton lands on). Only a state with no net reaction is a
-#: steady state of the BED with uniform gas, so the start's residual -- the surface
-#: rate and the gas source, each as its change over one transit of the bed -- joins the
-#: certificate: a first row that reacts (CO and O2 together) is refused as
-#: inadmissible rather than started from a state that is not one.
-BED_STARTS = ("clean", "feed")
+#: `carrier`: the bed as a reactor that has run on its CARRIER stream alone for a
+#: long time -- the injector valve shut, which is what precedes a recorded PRBS run.
+#: The gas is the carrier composition (`build_operators`' ``carrier_mol_frac``,
+#: declared by the run, never read off the reconstructed inlet) at every node. The
+#: surface is the equilibrium of the reversible steps under that gas -- the Boltzmann
+#: coverages of `boltzmann.equilibrium_guess`, which a carrier that drives no net
+#: reaction makes EXACT -- or, where it is not exact, a hold of `CARRIER_HOLD_STEPS`
+#: backward-Euler steps from it, from the run's `dt`, each `CARRIER_HOLD_GROWTH`
+#: times the last, under a PROJECTED-ONLY Newton (`CARRIER_HOLD_BUDGET`), so no hold
+#: iterate leaves the simplex: whichever of the two has the smaller start residual.
+#: That residual -- the surface rate and the gas source, each as its change over one
+#: transit of the bed, and any distance of the coverages outside the simplex -- joins
+#: the certificate: a carrier that reacts, or a start that is not physical, is
+#: refused rather than started from.
+#:
+#: `feed` (contract 0.14.0, withdrawn the same day) started from the first
+#: RECONSTRUCTED inlet row. Measured rows carry trace CO from the tracer shift, under
+#: which uniform gas is no steady state, and its unprojected hold could reach a root
+#: outside the simplex (O2* -7e-6, O* 1.000008). Both are why the start is now the
+#: declared carrier, from the closed-form equilibrium.
+BED_STARTS = ("clean", "carrier")
 DEFAULT_BED_START = "clean"
-#: The feed hold's constants. Part of what `feed` means, never knobs: 48 doublings
-#: from a 1 ms step reach ~1e11 s, past any relaxation a surface has. The hold always
-#: uses the gated 20+20 step, whatever `surface_step` the run uses, so `feed` names
-#: one state under either step.
-FEED_HOLD_STEPS = 48
-FEED_HOLD_GROWTH = 2.0
-FEED_HOLD_STEP = "backward-euler-gated-20x20"
+#: The carrier hold's constants. Part of what `carrier` means, never knobs: 48
+#: doublings from a 1 ms step reach ~1e11 s, past any relaxation a surface has; the
+#: budget is 20 projected Newton iterations and no unprojected polish, whatever
+#: `surface_step` the run then marches with, so `carrier` names one state under either.
+CARRIER_HOLD_STEPS = 48
+CARRIER_HOLD_GROWTH = 2.0
+CARRIER_HOLD_BUDGET = (20, 0)
 
 
 def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
@@ -457,8 +474,8 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
     """Compile ``(integrate, outlet)`` for one mechanism on one bed.
 
     `bed_start` names what the bed holds when the run begins (`BED_STARTS`). Under
-    `feed` the passed ``theta0`` is where the feed hold starts and ``c0`` is not
-    read: the gas is the first inlet row at every node. `integrate.start(k, inlet,
+    `carrier` neither ``theta0`` nor ``c0`` is read: the gas is the operators'
+    ``carrier_mol_frac`` at every node and the surface its polished equilibrium. `integrate.start(k, inlet,
     theta0, c0)` returns the ``(theta, c, residual)`` the run begins from, and the
     residual is folded into every certificate.
 
@@ -502,6 +519,10 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
             f"surface_step {surface_step!r} is not implemented; this spoke implements "
             f"{list(SURFACE_STEPS)}"
         )
+    if bed_start == "carrier" and operators.get("carrier_mol_frac") is None:
+        raise ValueError(
+            "bed_start 'carrier' needs the carrier stream's composition: pass "
+            "carrier_mol_frac to build_operators (the run declares it)")
     if bed_start not in BED_STARTS:
         raise ValueError(
             f"bed_start {bed_start!r} is not implemented; this spoke implements "
@@ -647,33 +668,50 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
 
     #: The gas residence time of the bed at the feed velocity, s.
     transit = bed.length_m * void / us0
-    hold_budget, hold_gate = SURFACE_STEPS[FEED_HOLD_STEP]
-    hold_step = _make_step(surface_rhs, hold_budget, hold_gate)
+    if bed_start == "carrier":
+        carrier_c = jnp.asarray(operators["carrier_mol_frac"] * c_total)
+        present = [name for name, y in zip(mech.gas, operators["carrier_mol_frac"]) if y > 0]
+        equilibrium, _info = _boltzmann.equilibrium_guess(mech, present)
+        hold_step = _make_step(surface_rhs, CARRIER_HOLD_BUDGET, None)
 
     def start(k, inlet, theta0, c0):
         """``(theta, c, residual)`` the run begins from (`BED_STARTS`)."""
         if bed_start == "clean":
             return theta0, c0, jnp.asarray(0.0)
-        feed = inlet[0]
-        activity = to_activity(feed)
+        activity = to_activity(carrier_c)
 
         def hold(carry, _):
             theta, h = carry
             theta, _res = hold_step(theta, activity, k, h)
-            return (theta, h * FEED_HOLD_GROWTH), None
+            return (theta, h * CARRIER_HOLD_GROWTH), None
 
-        (theta, _), _ = jax.lax.scan(hold, (theta0[0], dt), None, length=FEED_HOLD_STEPS)
-        # The start's certificate: how far the coverages, and the gas as a mole
-        # fraction, would move over ONE TRANSIT of the bed at that state. Zero
-        # exactly at a steady state of the bed with uniform gas. Measured over the
-        # transit and not over a run step, because a residual scaled by dt would
-        # let a reactive first row through at a small enough step.
-        surface_res = transit * jnp.max(jnp.abs(surface_rhs(theta, activity, k)))
-        gas_res = (transit * coupling
-                   * jnp.max(jnp.abs(rates(theta, activity, k) @ nu)) / c_total)
+        def residual(theta):
+            # The start's certificate: how far the coverages, and the gas as a mole
+            # fraction, would move over ONE TRANSIT of the bed at that state -- zero
+            # exactly at a steady state of the bed with uniform gas, and measured
+            # over the transit, not a run step, so no step size hides a reactive
+            # carrier -- and how far the state sits outside the simplex.
+            surface_res = transit * jnp.max(jnp.abs(surface_rhs(theta, activity, k)))
+            gas_res = (transit * coupling
+                       * jnp.max(jnp.abs(rates(theta, activity, k) @ nu)) / c_total)
+            outside = jnp.maximum(jnp.max(-theta), jnp.sum(theta) - 1.0)
+            return jnp.maximum(jnp.maximum(surface_res, gas_res), jnp.maximum(outside, 0.0))
+
+        guess = equilibrium(k, activity)
+        (held, _), _ = jax.lax.scan(hold, (guess, dt), None, length=CARRIER_HOLD_STEPS)
+        # The better of the two, by the certificate itself. Under a carrier that
+        # drives no net reaction the equilibrium IS the steady state, and the hold's
+        # long backward-Euler steps can only lose it: with a reverse constant near
+        # 1e17 (a weakly bound O* fitted unbounded) the Newton matrix at h ~ 1e11 s
+        # is conditioned past double precision and walked the exact equilibrium to
+        # a residual of 3e4. The hold earns its place where the guess is not the
+        # steady state (rows that leave a species undetermined, a carrier that
+        # reacts), and there it is kept.
+        r_guess, r_held = residual(guess), residual(held)
+        theta = jnp.where(r_held < r_guess, held, guess)
         return (jnp.tile(theta[None, :], (grid.n_nodes, 1)),
-                jnp.tile(feed[None, :], (n_unk, 1)),
-                jnp.maximum(surface_res, gas_res))
+                jnp.tile(carrier_c[None, :], (n_unk, 1)),
+                jnp.minimum(r_guess, r_held))
 
     def advance(k, carry, inlet_mid):
         """One Strang step: transport half, node-local reaction, transport half."""
