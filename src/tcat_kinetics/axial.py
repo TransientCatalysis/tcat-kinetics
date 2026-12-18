@@ -39,10 +39,13 @@ injector pulse changes the total flow by several percent -- so the difference is
 explicitly, as a correction to a term whose own timescale is the bed transit time. That is not stiff
 and does not need to be inside the implicit solve.
 
-Everything stays inside `lax.scan` with fixed iteration counts because `fit.py`,
-`campaign.py` and `design.py` all take `jax.jacfwd` straight through the trajectory.
-An adaptive step or a convergence loop would break that, and the exact sensitivities
-are the main thing this implementation has over the reference.
+Everything stays inside `lax.scan` with a fixed step because `fit.py`,
+`campaign.py` and `design.py` all take `jax.jacfwd` straight through the trajectory,
+and the exact sensitivities are the main thing this implementation has over the
+reference. The node-local Newton solve may stop at convergence
+(`backward-euler-gated-20x20`, `SURFACE_STEPS`) without breaking that: its tangent
+is the implicit-function-theorem solve at the returned root, never the unrolled
+iterations, so how many iterations reached the root does not enter a derivative.
 """
 
 from __future__ import annotations
@@ -55,7 +58,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import transport as _tr
-from .integrate import AXIAL_NEWTON_BUDGET, _make_step, compile_rhs
+from .integrate import (AXIAL_NEWTON_BUDGET, GATED_POLISH_TOL, GATED_PROJECTED_TOL,
+                        _make_step, compile_rhs)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -387,11 +391,86 @@ DEFAULT_VELOCITY = "psu-variable"
 #: differential treatment's, so the two reactors can be compared by subtraction.
 RATE_BASES = ("per-catalyst-mass", "per-site")
 
+#: The node-local surface solve, by the solver name a bed artifact is minted under:
+#: name -> ((projected, polish) iteration caps, (projected, polish) exit
+#: tolerances or None to run to the caps). Each entry is a different computation,
+#: so its numbers are constants of the name, never knobs.
+#:
+#: `backward-euler-damped` is the bed's original solve, 6 projected + 6 damped
+#: polish iterations always run to the end (`integrate.AXIAL_NEWTON_BUDGET`). It is
+#: kept bit for bit: every axial artifact so far is minted under it.
+#:
+#: `backward-euler-gated-20x20` (2026-12-18, tcat-kinetics#7) is the same backward-
+#: Euler step with each phase stopped once it has converged, at most 20 + 20, with
+#: the exit tolerances of the gradientless `sdirk2-gated-20x40`. The 6 + 6 budget
+#: runs out as `dt` shrinks: on the example bed's synthetic stress case at
+#: 0.094 ms one node's local solve was left at a defect of 3.7e-4 that three more
+#: iterations take below 5e-17 (Gabriel, tcat-kinetics#7), and the measured case in
+#: #7 failed the same way at the same step while its outlet had stopped moving.
+#: So the certificate was right that those solves had not converged; the
+#: budget was too small to finish them. Converged steps cost what they did
+#: before, since a gated phase exits as soon as its residual is under tolerance.
+SURFACE_STEPS = {
+    "backward-euler-damped": (AXIAL_NEWTON_BUDGET, None),
+    "backward-euler-gated-20x20": ((20, 20), (GATED_PROJECTED_TOL, GATED_POLISH_TOL)),
+}
+DEFAULT_SURFACE_STEP = "backward-euler-damped"
+
+#: What the bed holds when the integration begins (`compile_axial_integrator`'s
+#: `bed_start`). Part of what a fit computes: the start changes the trajectory, so
+#: a caller that hashes a solver name or parameter must map it to one value here.
+#:
+#: `clean`: no gas anywhere and a bare surface, then the measured inlet is switched
+#: on. The reference's convention, and the default. Its first feed front enters an
+#: empty tube, which is the sharpest front a run ever sees: `upwind2`/`centred`
+#: transport undershoots it, the surface solve is then fed a negative gas activity,
+#: and every certificate failure of tcat-kinetics#7's real-data sweep that was not a
+#: Newton budget lived in that first half second.
+#:
+#: `feed`: the bed as a reactor that has been running on its first inlet row for a
+#: long time -- the state a real PRBS run starts from. The gas is that row at every
+#: node; the coverages are the steady state of the run's OWN surface equations
+#: under it, reached from the passed `theta0` by a hold of `FEED_HOLD_STEPS`
+#: backward-Euler steps from the run's `dt`, each `FEED_HOLD_GROWTH` times the last
+#: (pseudo-transient continuation: the root the clean surface relaxes to, not
+#: whichever root a bare Newton lands on). Only a state with no net reaction is a
+#: steady state of the BED with uniform gas, so the start's residual -- the surface
+#: rate and the gas source, each as its change over one transit of the bed -- joins the
+#: certificate: a first row that reacts (CO and O2 together) is refused as
+#: inadmissible rather than started from a state that is not one.
+BED_STARTS = ("clean", "feed")
+DEFAULT_BED_START = "clean"
+#: The feed hold's constants. Part of what `feed` means, never knobs: 48 doublings
+#: from a 1 ms step reach ~1e11 s, past any relaxation a surface has. The hold always
+#: uses the gated 20+20 step, whatever `surface_step` the run uses, so `feed` names
+#: one state under either step.
+FEED_HOLD_STEPS = 48
+FEED_HOLD_GROWTH = 2.0
+FEED_HOLD_STEP = "backward-euler-gated-20x20"
+
 
 def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
                              velocity: str = "psu-variable",
-                             rate_basis: str = "per-catalyst-mass"):
+                             rate_basis: str = "per-catalyst-mass",
+                             surface_step: str = DEFAULT_SURFACE_STEP,
+                             bed_start: str = DEFAULT_BED_START):
     """Compile ``(integrate, outlet)`` for one mechanism on one bed.
+
+    `bed_start` names what the bed holds when the run begins (`BED_STARTS`). Under
+    `feed` the passed ``theta0`` is where the feed hold starts and ``c0`` is not
+    read: the gas is the first inlet row at every node. `integrate.start(k, inlet,
+    theta0, c0)` returns the ``(theta, c, residual)`` the run begins from, and the
+    residual is folded into every certificate.
+
+    `surface_step` names the node-local Newton solve (`SURFACE_STEPS`); it is part
+    of the bed solver's identity, so a caller that hashes a solver name must map
+    that name to exactly one value here.
+
+    `integrate.feasibility(k, inlet, theta0, c0)` re-runs the same trajectory and
+    reports, per step, how far it leaves the physical region after each split
+    stage (see its docstring). It is a diagnostic, not part of the certificate: the Newton
+    certificate says the equations were solved, and this says whether the state
+    they were solved at is a state of the chemistry.
 
     `integrate(k, inlet, theta0, c0)` returns the gas field, coverage field, and worst Newton residual over
     the run, both in the model's own units (concentrations, mol/m3). `outlet(k,
@@ -417,6 +496,16 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         raise ValueError(
             f"rate_basis {rate_basis!r} is not implemented; this spoke implements "
             f"{list(RATE_BASES)}"
+        )
+    if surface_step not in SURFACE_STEPS:
+        raise ValueError(
+            f"surface_step {surface_step!r} is not implemented; this spoke implements "
+            f"{list(SURFACE_STEPS)}"
+        )
+    if bed_start not in BED_STARTS:
+        raise ValueError(
+            f"bed_start {bed_start!r} is not implemented; this spoke implements "
+            f"{list(BED_STARTS)}"
         )
     from .mechanism import require_single_site
 
@@ -460,7 +549,8 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
     def surface_rhs(theta, activity, k):
         return dtheta_dt(theta, activity, k) / surface_divisor
 
-    step_surface = jax.vmap(_make_step(surface_rhs, AXIAL_NEWTON_BUDGET), in_axes=(0, 0, None, None))
+    budget, gate = SURFACE_STEPS[surface_step]
+    step_surface = jax.vmap(_make_step(surface_rhs, budget, gate), in_axes=(0, 0, None, None))
 
     # Net stoichiometric coefficient of each gas species in each step, derived from
     # the mechanism rather than hard-coded -- a second CO2-producing route needs no
@@ -555,6 +645,36 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
             c_new = c_new.at[1:].add(dt * expansion(c))
         return c_new, theta_new, jnp.max(res)
 
+    #: The gas residence time of the bed at the feed velocity, s.
+    transit = bed.length_m * void / us0
+    hold_budget, hold_gate = SURFACE_STEPS[FEED_HOLD_STEP]
+    hold_step = _make_step(surface_rhs, hold_budget, hold_gate)
+
+    def start(k, inlet, theta0, c0):
+        """``(theta, c, residual)`` the run begins from (`BED_STARTS`)."""
+        if bed_start == "clean":
+            return theta0, c0, jnp.asarray(0.0)
+        feed = inlet[0]
+        activity = to_activity(feed)
+
+        def hold(carry, _):
+            theta, h = carry
+            theta, _res = hold_step(theta, activity, k, h)
+            return (theta, h * FEED_HOLD_GROWTH), None
+
+        (theta, _), _ = jax.lax.scan(hold, (theta0[0], dt), None, length=FEED_HOLD_STEPS)
+        # The start's certificate: how far the coverages, and the gas as a mole
+        # fraction, would move over ONE TRANSIT of the bed at that state. Zero
+        # exactly at a steady state of the bed with uniform gas. Measured over the
+        # transit and not over a run step, because a residual scaled by dt would
+        # let a reactive first row through at a small enough step.
+        surface_res = transit * jnp.max(jnp.abs(surface_rhs(theta, activity, k)))
+        gas_res = (transit * coupling
+                   * jnp.max(jnp.abs(rates(theta, activity, k) @ nu)) / c_total)
+        return (jnp.tile(theta[None, :], (grid.n_nodes, 1)),
+                jnp.tile(feed[None, :], (n_unk, 1)),
+                jnp.maximum(surface_res, gas_res))
+
     def advance(k, carry, inlet_mid):
         """One Strang step: transport half, node-local reaction, transport half."""
         c, theta, worst = carry
@@ -574,13 +694,14 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
         is the worst implicit-solve residual over every node and step, the
         convergence certificate for the stiff surface half.
         """
+        theta0, c0, worst0 = start(k, inlet, theta0, c0)
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
             c, theta, worst = advance(k, carry, inlet_mid)
             return (c, theta, worst), (c, theta)
 
-        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (c0, theta0, 0.0), mid)
+        (_, _, worst), (cs, thetas) = jax.lax.scan(body, (c0, theta0, worst0), mid)
         return (jnp.concatenate([c0[None, ...], cs]),
                 jnp.concatenate([theta0[None, ...], thetas]),
                 worst)
@@ -597,13 +718,14 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
 
         Returns ``(outlet concentrations (n_step, n_gas), newton_residual_max)``.
         """
+        theta0, c0, worst0 = start(k, inlet, theta0, c0)
         mid = 0.5 * (inlet[1:] + inlet[:-1])
 
         def body(carry, inlet_mid):
             c, theta, worst = advance(k, carry, inlet_mid)
             return (c, theta, worst), c[-1]
 
-        (_, _, worst), last = jax.lax.scan(body, (c0, theta0, 0.0), mid)
+        (_, _, worst), last = jax.lax.scan(body, (c0, theta0, worst0), mid)
         return jnp.concatenate([c0[-1][None, :], last]), worst
 
     @jax.jit
@@ -630,6 +752,65 @@ def compile_axial_integrator(mech, bed: Bed, grid: AxialGrid, operators: dict,
 
         return outlet_all(k, inlet, theta0, c0)[:, column]
 
+    def worst_outside(c, theta):
+        """(most negative gas mole fraction, most negative coverage, largest
+        coverage sum above one) of one state; each is 0 when the state is
+        physical, so a max over a trajectory is 0 exactly when every state was."""
+        return (jnp.maximum(0.0, -jnp.min(c) / c_total),
+                jnp.maximum(0.0, -jnp.min(theta)),
+                jnp.maximum(0.0, jnp.max(jnp.sum(theta, axis=-1)) - 1.0))
+
+    @jax.jit
+    def feasibility(k, inlet, theta0, c0):
+        """How far the trajectory leaves the physical region, step by step.
+
+        Replays `advance` stage by stage -- the same functions in the same order,
+        so the states are the ones `integrate` visits -- and returns four arrays of
+        one value per step (aligned with `inlet[1:]`, the states `integrate`
+        returns after row 0), each the worst excursion over the bed's nodes:
+
+        - ``gas_after_transport``: most negative gas mole fraction after either
+          transport half. A non-monotone stencil (`upwind2`, `centred`) under-
+          shoots at a sharp front, and from a clean bed the first feed front is
+          as sharp as it gets.
+        - ``gas_after_reaction`` / ``surface_after_reaction``: the same for the
+          gas and the coverages after the reaction step. A negative gas activity
+          fed to the surface solve can give a converged root with negative
+          coverages, and the Newton certificate passes it, because it IS a root
+          of the discrete equations -- and not the only one: on the synthetic
+          stress case of tcat-kinetics#7 the two `SURFACE_STEPS` certified
+          different roots (coverage minima -0.37 and -0.12) at the same step.
+        - ``surface_sum_excess``: largest coverage sum above one.
+
+        Every value is 0 on a physical state. Per step, not a single maximum,
+        because where it happens decides what it means: on the invented golden
+        bed the first front into the clean bed is the worst excursion (gas to
+        -0.9% of the total, coverages to -1.4% in the first 0.5 s) while each
+        later pulse edge dips about ten times less, so an excursion confined to
+        a fit's buffer and one inside its scored window are different findings,
+        and the caller is the one that knows the window. Costs one more
+        integration.
+        """
+        theta0, c0, _ = start(k, inlet, theta0, c0)
+        mid = 0.5 * (inlet[1:] + inlet[:-1])
+
+        def body(carry, inlet_mid):
+            c, theta = carry
+            c = transport_half(c, inlet_mid)
+            g1, _, _ = worst_outside(c, theta)
+            c_full = jnp.vstack([inlet_mid[None, :], c])
+            c_full, theta, _ = react(c_full, theta, k)
+            g2, s2, sum2 = worst_outside(c_full, theta)
+            c = transport_half(c_full[1:], inlet_mid)
+            g3, _, _ = worst_outside(c, theta)
+            return (c, theta), jnp.stack([jnp.maximum(g1, g3), g2, s2, sum2])
+
+        _, per_step = jax.lax.scan(body, (c0, theta0), mid)
+        return dict(zip(("gas_after_transport", "gas_after_reaction",
+                         "surface_after_reaction", "surface_sum_excess"), per_step.T))
+
+    integrate.feasibility = feasibility
+    integrate.start = jax.jit(start)
     outlet.all = outlet_all
     outlet.with_certificate = integrate_outlet
     return integrate, outlet
