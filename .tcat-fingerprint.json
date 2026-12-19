@@ -3,9 +3,9 @@
   "format": 2,
   "packages": {
     "tcat_kinetics": {
-      "version": "0.4.0",
-      "digest": "e09cb11dc1afdc2f43b8d726444263416b83b9e87ca0990afb50d2215a45cc97",
-      "files": 12
+      "version": "0.5.0",
+      "digest": "d7a52da7a84571752b1002c04af461039650a41f9c44041dd911db9607f22a75",
+      "files": 13
     }
   }
 }
